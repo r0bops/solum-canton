@@ -1,0 +1,4 @@
+.daml/
+node_modules/
+dist/
+.env
