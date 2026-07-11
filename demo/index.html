@@ -217,6 +217,12 @@ table.matrix .n{color:#3A423B}
 .log{margin-top:16px}
 .log-entry{font-size:11.5px;color:var(--bone-dim);padding:6px 0;border-bottom:1px dotted var(--vault-line)}
 .log-entry .t{color:var(--verdigris-soft)}
+.log-entry .uid{color:var(--bronze-soft);font-size:10.5px;margin-left:6px}
+.cid-row{float:right;display:inline-flex;align-items:center;gap:6px;font-weight:400;text-transform:none;letter-spacing:0}
+.cid{font-family:var(--mono);font-size:10.5px;color:var(--bone-dim);background:var(--vault);padding:2px 6px;border-radius:3px}
+.cid-copy{background:none;border:1px solid var(--vault-line);color:var(--bone-dim);border-radius:3px;padding:2px 7px;font-size:10px;letter-spacing:.06em;text-transform:uppercase}
+.cid-copy:hover{color:var(--bone);border-color:var(--bronze)}
+.rstep.loading{opacity:.7;border-color:var(--bronze-soft)}
 </style>
 </head>
 <body>
@@ -371,7 +377,7 @@ table.matrix .n{color:#3A423B}
   <div class="app-top">
     <div>
       <div class="wordmark">S<span style="color:var(--bronze-soft)">o</span>lum</div>
-      <div class="sub">Registry demo · simulated ledger, real privacy rules</div>
+      <div class="sub">Registry demo · live on Canton — …</div>
     </div>
     <button class="back" onclick="exitApp()">← Back to overview</button>
   </div>
@@ -396,7 +402,7 @@ table.matrix .n{color:#3A423B}
 
     <main class="panel">
       <h2>Privacy lens</h2>
-      <div class="panel-sub">the same ledger, seen from each participant node</div>
+      <div class="panel-sub">live ACS query as this party</div>
       <div class="roles" id="roles"></div>
       <div class="viewer-head">
         <div class="viewer-title" id="viewerTitle"></div>
@@ -412,164 +418,6 @@ table.matrix .n{color:#3A423B}
   </div>
 </div>
 
-<script>
-// ─── Parties ──────────────────────────────────────────────────────────────
-const PARTIES = [
-  {id:'operator', name:'Solum',         tag:'operator',       color:'var(--slate)',          reg:false,
-   sub:'Matches offers to commitments. Sees the order flow it must match and the audit trail it signs — it never custodies assets.'},
-  {id:'issuer',   name:'AndesRobotics', tag:'issuer',         color:'var(--sand)',           reg:false,
-   sub:'The private company. Signatory on its own share contracts: a live, always-accurate cap table with no manual transfer approvals.'},
-  {id:'alice',    name:'Alice',         tag:'seller · MX',    color:'var(--bronze-soft)',    reg:false,
-   sub:'Holds shares from a crowdfunding round. Wants partial liquidity years before any exit.'},
-  {id:'bob',      name:'Bob',           tag:'buyer · CO',     color:'var(--verdigris-soft)', reg:false,
-   sub:'Cross-border buyer, paying in cETH.'},
-  {id:'carol',    name:'Carol',         tag:'investor · MX',  color:'var(--stone)',          reg:false,
-   sub:'Same company, same share class, same jurisdiction as Alice. The privacy control subject.'},
-  {id:'cnbv',     name:'CNBV',          tag:'regulator · MX', color:'var(--bronze-soft)',    reg:true,
-   sub:'Mexico. Observer on MX-jurisdiction contracts — and nothing beyond them.'},
-  {id:'sfc',      name:'SFC',           tag:'regulator · CO', color:'var(--verdigris-soft)', reg:true,
-   sub:'Colombia. Observer on CO-jurisdiction contracts — and nothing beyond them.'},
-];
-const ALLP = [...PARTIES.map(p=>p.id), 'onrails'];
-const PNAME = {operator:'Solum', issuer:'AndesRobotics', alice:'Alice', bob:'Bob', carol:'Carol', cnbv:'CNBV', sfc:'SFC', onrails:'onRails'};
-
-// ─── Ledger sim (stakeholders mirror Daml signatory/observer sets) ────────
-let ledger = [], log = [], stepIdx = 0, activeRole = 'alice', view = 'contracts', lastAtomic = null;
-
-const STEPS = [
-  {label:'Onboard investors', cap:'KYC credentials for Alice (MX) and Bob (CO)', run(){
-    add('VerifiedInvestor', ['operator','alice','cnbv'], {investor:'Alice', jurisdiction:'MX', kycRef:'kyc-alice-001'});
-    add('VerifiedInvestor', ['operator','bob','sfc'],    {investor:'Bob',   jurisdiction:'CO', kycRef:'kyc-bob-001'});
-    logIt('KYC credentials issued — Alice (MX), Bob (CO)');
-  }},
-  {label:'Issue shares', cap:'Primary issuance to Alice and Carol', run(){
-    add('ShareHolding', ['issuer','alice','cnbv'], {owner:'Alice', company:'andes-robotics', class:'A', amount:'1,000', 'observed by':'CNBV'}, 'holding-alice');
-    add('ShareHolding', ['issuer','carol','cnbv'], {owner:'Carol', company:'andes-robotics', class:'A', amount:'500', 'observed by':'CNBV'});
-    logIt('AndesRobotics issues 1,000 sh → Alice · 500 sh → Carol');
-  }},
-  {label:'Fund the buyer', cap:'onRails mints 2.5 cETH to Bob', run(){
-    add('CethHolding', ['onrails','bob'], {owner:'Bob', amount:'2.5 cETH', registry:'onRails'}, 'ceth-bob');
-    logIt('onRails mints 2.5 cETH → Bob');
-  }},
-  {label:'List a slice', cap:'Alice splits 250 sh and posts a SellOffer', run(){
-    upd('holding-alice', {amount:'750'});
-    add('ShareHolding', ['issuer','alice','cnbv'], {owner:'Alice', company:'andes-robotics', class:'A', amount:'250 (slice)', 'observed by':'CNBV'}, 'slice-alice');
-    add('SellOffer', ['alice','operator','cnbv'], {seller:'Alice', company:'andes-robotics', amount:'250', ask:'0.8 cETH'}, 'offer', 'offer');
-    logIt('Alice lists 250 sh at 0.8 cETH — visible to Solum + CNBV only');
-  }},
-  {label:'Commit funds', cap:'Bob posts a BuyCommitment up to 1.0 cETH', run(){
-    add('BuyCommitment', ['bob','operator','sfc'], {buyer:'Bob', company:'andes-robotics', max:'1.0 cETH'}, 'commit', 'offer');
-    logIt('Bob commits up to 1.0 cETH — visible to Solum + SFC only');
-  }},
-  {label:'Atomic settlement', cap:'One transaction: payment, delivery, audit', run(){
-    del('offer'); del('commit'); del('slice-alice'); del('ceth-bob');
-    add('ShareHolding', ['issuer','bob','sfc'], {owner:'Bob', company:'andes-robotics', class:'A', amount:'250', 'observed by':'SFC ← moved with owner'});
-    add('CethHolding', ['onrails','alice'], {owner:'Alice', amount:'0.8 cETH', registry:'onRails'});
-    add('CethHolding', ['onrails','bob'],   {owner:'Bob', amount:'1.7 cETH (change)', registry:'onRails'});
-    add('SettlementRecord', ['operator','alice','bob','cnbv','sfc'],
-        {seller:'Alice', buyer:'Bob', shares:'250', price:'0.8 cETH', 'delivered to':'CNBV + SFC'}, null, 'settlement');
-    lastAtomic = [
-      ['Payment',  '0.8 cETH — Bob → Alice (change 1.7 cETH back to Bob)'],
-      ['Delivery', '250 sh Class A — Alice → Bob · observer moves CNBV → SFC'],
-      ['Audit',    'SettlementRecord delivered to Alice, Bob, CNBV and SFC'],
-    ];
-    logIt('ATOMIC TX — 0.8 cETH Bob→Alice · 250 sh Alice→Bob · audit to both regulators');
-  }},
-];
-const NUM = ['I','II','III','IV','V','VI'];
-
-function add(tpl, stakeholders, fields, key=null, kind=''){ledger.push({tpl,stakeholders,fields,key,kind})}
-function del(key){ledger = ledger.filter(c=>c.key!==key)}
-function upd(key, patch){const c=ledger.find(c=>c.key===key); if(c) Object.assign(c.fields,patch)}
-function logIt(msg){log.unshift({t:new Date().toLocaleTimeString(), msg})}
-
-// ─── Rendering ────────────────────────────────────────────────────────────
-function renderSteps(){
-  document.getElementById('steps').innerHTML = STEPS.map((s,i)=>`
-    <button class="rstep ${i<stepIdx?'done':''}" ${i!==stepIdx?'disabled':''} onclick="runStep(${i})">
-      <span class="rn">${NUM[i]}</span>
-      <span><b>${s.label}</b><span class="cap">${s.cap}</span></span>
-    </button>`).join('');
-}
-function renderRoles(){
-  document.getElementById('roles').innerHTML = PARTIES.map(p=>`
-    <button class="role ${p.reg?'regulator':''} ${p.id===activeRole?'active':''}" style="--pc:${p.color}" onclick="setRole('${p.id}')">
-      <span class="swatch"></span>${p.name}<span class="j">${p.tag}</span>
-    </button>`).join('');
-}
-function contractsView(){
-  const visible = ledger.filter(c=>c.stakeholders.includes(activeRole));
-  const hidden  = ledger.length - visible.length;
-  if(!ledger.length)
-    return `<div class="empty">The registry is empty. Run step <b>I</b> in the workflow rail to begin.</div>`;
-  if(!visible.length)
-    return `<div class="empty"><b>${hidden} contract${hidden!==1?'s':''}</b> exist on the ledger — this party's node holds none of them.<br>Not encrypted. Not locked. Simply never delivered here.</div>`;
-  let html = `<div class="section-label">visible contracts · ${visible.length} of ${ledger.length} on ledger</div>` +
-    visible.map(c=>`
-      <div class="contract ${c.kind}">
-        <div class="tpl">${c.tpl}</div>
-        <div class="fields">${Object.entries(c.fields).map(([k,v])=>`<span><b>${k}:</b> ${v}</span>`).join('')}</div>
-      </div>`).join('');
-  if(hidden) html += `<div class="empty" style="margin-top:10px">+ <b>${hidden}</b> more contract${hidden!==1?'s':''} on the ledger that this node cannot see exist.</div>`;
-  if(lastAtomic && ['operator','alice','bob','cnbv','sfc'].includes(activeRole)){
-    html += `<div class="atomic"><div class="ahead">Atomic transaction — three legs, one commit</div>` +
-      lastAtomic.map((l,i)=>`<div class="aleg"><span class="an">${i+1}</span><span><b>${l[0]}:</b> ${l[1]}</span></div>`).join('') + `</div>`;
-  }
-  return html;
-}
-function matrixView(){
-  if(!ledger.length)
-    return `<div class="empty">The registry is empty. Run step <b>I</b> to populate the matrix.</div>`;
-  let rows = ledger.map(c=>{
-    const cells = ALLP.map(p=>`<td class="${c.stakeholders.includes(p)?'y':'n'}">${c.stakeholders.includes(p)?'●':'·'}</td>`).join('');
-    return `<tr><td>${c.tpl}${c.fields.owner?` — ${c.fields.owner}`:c.fields.seller?` — ${c.fields.seller}`:c.fields.investor?` — ${c.fields.investor}`:c.fields.buyer?` — ${c.fields.buyer}`:''}</td>${cells}</tr>`;
-  }).join('');
-  return `<div class="section-label">every contract × every node</div>
-    <div class="matrix-wrap"><table class="matrix">
-      <tr><th>Contract</th>${ALLP.map(p=>`<th>${PNAME[p]}</th>`).join('')}</tr>${rows}
-    </table></div>
-    <div class="matrix-note">No column ever fills completely: nobody — operator, issuer, or regulator — holds the full cap table. This grid is the product.</div>`;
-}
-const NOTES = {
-  carol: `<b>THE CONTROL CASE —</b> Carol holds the same share class, in the same company, in the same jurisdiction as Alice, and sees only her own parcel. On a public chain, even with encrypted balances, she would at least see the transaction graph. Here: nothing.`,
-  cnbv:  `<b>JURISDICTION-SCOPED OVERSIGHT —</b> CNBV observes every Mexico-side position and the cross-border settlement that touched its jurisdiction — in real time, as an observer party, with no decryption key to hold or lose.`,
-  sfc:   `<b>JURISDICTION-SCOPED OVERSIGHT —</b> SFC observes Bob's position and the settlement, because Colombia was party to that trade. It never sees Alice's or Carol's remaining Mexican positions.`,
-  operator:`<b>THE MATCHING OPERATOR —</b> Solum sees the offers and commitments it must match — the minimum for price discovery — plus the audit trail it signs. Settlement is atomic DvP: no escrow, no custody, which is the legal shield.`,
-  issuer:`<b>THE ISSUER —</b> signatory on its own share contracts, so the cap table is live and accurate by construction. No manual transfer approvals, no spreadsheet reconciliation, and no view into how trades were paid.`,
-  alice: `<b>THE SELLER —</b> Alice exited a quarter of her position without revealing her stake to any other investor, and without waiting years for an exit. Only her counterparty and the entitled regulators know the trade exists.`,
-  bob:   `<b>THE BUYER —</b> Bob paid in cETH atomically against delivery: no escrow, no bridge, no settlement risk. His new holding is observed by his regulator — visibility follows jurisdiction.`,
-};
-function renderView(){
-  const p = PARTIES.find(x=>x.id===activeRole);
-  document.getElementById('viewerTitle').textContent = `${p.name} — participant node`;
-  document.getElementById('viewerSub').textContent = p.sub;
-  document.getElementById('viewBody').innerHTML = view==='contracts' ? contractsView() : matrixView();
-  document.getElementById('privacyNote').innerHTML = NOTES[activeRole];
-  document.getElementById('log').innerHTML = log.map(l=>`<div class="log-entry"><span class="t">${l.t}</span> — ${l.msg}</div>`).join('')
-    || `<div class="log-entry">No transactions yet.</div>`;
-}
-function runStep(i){ if(i!==stepIdx) return; STEPS[i].run(); stepIdx++; renderSteps(); renderView(); }
-function runAll(){ while(stepIdx < STEPS.length){ STEPS[stepIdx].run(); stepIdx++; } renderSteps(); renderView(); }
-function resetLedger(){ ledger=[]; log=[]; stepIdx=0; lastAtomic=null; renderSteps(); renderView(); }
-function setRole(r){ activeRole = r; renderRoles(); renderView(); }
-function setView(v){ view = v;
-  document.getElementById('tabContracts').classList.toggle('active', v==='contracts');
-  document.getElementById('tabMatrix').classList.toggle('active', v==='matrix');
-  renderView(); }
-
-// ─── Landing ⇄ app ───────────────────────────────────────────────────────
-function enterApp(e){ if(e) e.preventDefault();
-  document.getElementById('landing').style.display='none';
-  document.getElementById('app').classList.add('active');
-  document.body.classList.add('in-app');
-  window.scrollTo(0,0); }
-function exitApp(){
-  document.getElementById('app').classList.remove('active');
-  document.getElementById('landing').style.display='block';
-  document.body.classList.remove('in-app');
-  window.scrollTo(0,0); }
-
-renderSteps(); renderRoles(); renderView();
-</script>
+<script src="/app.js"></script>
 </body>
 </html>
