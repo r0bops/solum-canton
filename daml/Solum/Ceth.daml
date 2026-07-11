@@ -1,0 +1,53 @@
+-- | Simplified cETH holding used as the payment leg of DvP settlement.
+--
+-- PRODUCTION NOTE: on Canton mainnet this module is replaced by the real
+-- cETH asset operated by onRails, which is CIP-56 compliant (Canton Token
+-- Standard). The `TransferCeth` choice below maps 1:1 onto the token
+-- standard's transfer/allocation interfaces, so swapping this mock for the
+-- real instrument changes the settlement code path, not the model.
+-- This mock exists so the full DvP flow runs end-to-end on a local sandbox
+-- and in `daml test` without external dependencies.
+module Solum.Ceth where
+
+-- | A cETH position. `registry` models the instrument administrator
+-- (onRails). Both registry and owner sign, mirroring how token-standard
+-- holdings require issuer + owner authority.
+template CethHolding
+  with
+    registry : Party   -- instrument admin (onRails in production)
+    owner    : Party
+    amount   : Decimal
+  where
+    signatory registry, owner
+    ensure amount > 0.0
+
+    -- | Pay `transferAmount` to `newOwner`, keeping any remainder.
+    -- Requires authority of both current and new owner; in the DvP
+    -- transaction tree both are in scope (see Solum.Main).
+    choice TransferCeth : ContractId CethHolding
+      with
+        newOwner       : Party
+        transferAmount : Decimal
+      controller owner, newOwner
+      do
+        assertMsg "transfer amount must be positive and within balance"
+          (transferAmount > 0.0 && transferAmount <= amount)
+        when (transferAmount < amount) do
+          _ <- create this with amount = amount - transferAmount
+          pure ()
+        create this with owner = newOwner, amount = transferAmount
+
+-- | Registry offers a freshly minted position; owner accepts.
+-- (Propose/accept so the owner's signature is genuine, not forged.)
+template CethMintProposal
+  with
+    registry : Party
+    owner    : Party
+    amount   : Decimal
+  where
+    signatory registry
+    observer owner
+
+    choice AcceptCeth : ContractId CethHolding
+      controller owner
+      do create CethHolding with registry, owner, amount
