@@ -36,12 +36,12 @@ Endpoints and auth recipe: see `HACKATHON.md`.
 
 ### Party self-allocation — GO/NO-GO
 - **JSON API** (`POST /v2/parties`): **DENIED** — HTTP 403, `PERMISSION_DENIED` ("A security-sensitive error has been received"). User lacks the required platform right (`CanCreateParty`).
-- **gRPC CLI** (`daml ledger allocate-party`): **TIMEOUT** on both attempts. `GRPCIOTimeout` from ledger-api-grpc:443. DNS resolves but TLS handshake or firewall blocks gRPC connections from this build environment.
+- **gRPC CLI** (`daml ledger allocate-party`): **DENIED** — `StatusPermissionDenied`, operator request id `c97535216a66f5730459b04fd13cac64`. (Earlier TIMEOUT was specific to the Command Code build sandbox; from a normal shell the gRPC transport works — TLS + HTTP/2 200 on VersionService.)
 - **Verdict**: **STOP — needs a platform support ticket**. User `4bd0d569-91b4-40b5-a0c8-0f9f2ba40631` needs `CanCreateParty` right. Once granted, the 7-party bootstrap script (`scripts/devnet-spike.sh`) is ready to run.
 
 ### DAR upload — GO/NO-GO
 - **JSON API** (`POST /v2/dars?vetAllPackages=true`): **DENIED** — same 403 PERMISSION_DENIED.
-- **gRPC CLI** (`daml ledger upload-dar`): **TIMEOUT** — same `GRPCIOTimeout` as party allocation. The token is valid and the version check succeeded; the gRPC transport never established.
+- **gRPC CLI** (`daml ledger upload-dar`): **DENIED** — `StatusPermissionDenied`, operator request id `235c3028c6952a48e84cb2bf2c6f6264`. Transport itself is fine from a normal shell.
 - **Verdict**: **STOP — needs same `CanUploadDar` right**. Same ticket as party allocation.
 
 ### Wallet party ACS (read path)
@@ -57,8 +57,8 @@ Endpoints and auth recipe: see `HACKATHON.md`.
 ### go-daml evaluation
 - **Version**: `github.com/noders-team/go-daml` v0.7.0 — compiles and links against Go 1.26.0.
 - **Coverage**: Contains `SubmitAndWait`, `FindContractsByTemplate`, `AllocateParty`, `UploadDarFile` — full coverage of the needed operations.
-- **Requires**: gRPC connectivity to ledger-api-grpc:443 (TLS) with bearer token metadata. The gRPC path is blocked from this build environment (GRPCIOTimeout on every attempt with daml CLI).
-- **Verdict**: go-daml lib compiles and has the right APIs, but gRPC connectivity is unverifiable until deployed. If Phase 3 gRPC fails, fall back to JSON API v2 net/http client for all operations.
+- **Requires**: gRPC connectivity to ledger-api-grpc:443 (TLS) with bearer token metadata. **Verified reachable from a normal shell** (TLS 1.3 handshake + HTTP/2 200 on `com.daml.ledger.api.v2.VersionService`; PermissionDenied responses prove end-to-end gRPC works). The earlier GRPCIOTimeout was the Command Code build sandbox only.
+- **Verdict**: go-daml is viable for Phase 3 command submission + ACS. Keep the JSON API v2 net/http fallback as planned.
 - **Phase 3 strategy**: Build with go-daml for command submission + ACS. If gRPC times out in the Fly.io deployment environment too, implement jsonapi.go with net/http as pure fallback. Party allocation, DAR upload, and interface-filtered ACS use the JSON API v2 regardless (go-daml Admin API would need gRPC and separate admin credentials).
 
 ### Validator API
