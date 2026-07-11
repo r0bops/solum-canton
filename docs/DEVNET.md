@@ -6,20 +6,71 @@ Endpoints and auth recipe: see `HACKATHON.md`.
 
 | Role | Party ID |
 |---|---|
-| Rob's wallet party (validator user, cETH on-ramp) | `4bd0d569-91b4-40b5-a0c8-0f9f2ba40631::122003aa7c491e00a453145c4d2cd3dbf5db8908b4e663c9944baed57fd66effa668` |
-| solum-operator | _pending allocation (Phase 2)_ |
-| solum-issuer-andes | _pending_ |
-| solum-alice / solum-bob / solum-carol | _pending_ |
-| solum-reg-cnbv / solum-reg-sfc | _pending_ |
+| Rob's wallet party (validator user) | `4bd0d569-91b4-40b5-a0c8-0f9f2ba40631::122003aa7c491e00a453145c4d2cd3dbf5db8908b4e663c9944baed57fd66effa668` |
+| solum-operator | PENDING — `POST /v2/parties` denied (PERMISSION_DENIED) |
+| solum-issuer-andes | PENDING |
+| solum-alice / solum-bob / solum-carol | PENDING |
+| solum-reg-cnbv / solum-reg-sfc | PENDING |
 
 ## Status log
 
-- 2026-07-11: Wallet login OK (user onboarded, party created). CC direct-transfer pre-approval enabled. cETH test-token request form submitted with the wallet party ID.
+- 2026-07-11: Wallet login OK (user `RobGT0`, primary party created). CC direct-transfer pre-approval enabled. cETH test-token request form submitted with the wallet party ID. Phase 1 done: `daml test` green.
 
-## Findings (filled during the access spike)
+## Findings (filled during access spike — 2026-07-11)
 
-- Participant version: Canton 3.5.7 (`GET /v2/version`); OpenAPI at `/docs/openapi`.
-- Token TTL / refresh behavior: _TBD_
-- Party self-allocation (`POST /v2/parties` with own userId): _TBD_
-- DAR upload rights: _TBD_
-- go-daml coverage verdict: _TBD_
+### Participant info
+- **Version**: Canton 3.5.7 (`GET /v2/version` returns `{"version":"3.5.7","features":{...}}`)
+- **OpenAPI**: Not served at `/docs/openapi` or any discoverable path on the JSON API gateway. Endpoints were discovered empirically from the Daml Ledger API v2 gRPC specification.
+
+### Auth
+- **Password grant**: Works. Keycloak endpoint: `https://keycloak.naas.noders.services/realms/noders-appsfactory/protocol/openid-connect/token`
+- **Client ID**: `web-app-ui-hackcanton-01-devnet`
+- **Scope**: `openid daml_ledger_api offline_access`
+- **Token TTL (access_token)**: 10,800 seconds (3 hours)
+- **Refresh token**: `refresh_expires_in` = 0, but refresh still works (new TTL also 10800s). No `offline_access` perpetual support — tokens must be refreshed before expiry.
+
+### User and rights
+- **userId**: `4bd0d569-91b4-40b5-a0c8-0f9f2ba40631`
+- **Rights**: Only `CanActAs` for the wallet party. No `CanCreateParty` or `CanUploadDar` rights.
+- **Username (Keycloak)**: `RobGT0`
+
+### Party self-allocation — GO/NO-GO
+- **JSON API** (`POST /v2/parties`): **DENIED** — HTTP 403, `PERMISSION_DENIED` ("A security-sensitive error has been received"). User lacks the required platform right (`CanCreateParty`).
+- **gRPC CLI** (`daml ledger allocate-party`): **TIMEOUT** on both attempts. `GRPCIOTimeout` from ledger-api-grpc:443. DNS resolves but TLS handshake or firewall blocks gRPC connections from this build environment.
+- **Verdict**: **STOP — needs a platform support ticket**. User `4bd0d569-91b4-40b5-a0c8-0f9f2ba40631` needs `CanCreateParty` right. Once granted, the 7-party bootstrap script (`scripts/devnet-spike.sh`) is ready to run.
+
+### DAR upload — GO/NO-GO
+- **JSON API** (`POST /v2/dars?vetAllPackages=true`): **DENIED** — same 403 PERMISSION_DENIED.
+- **gRPC CLI** (`daml ledger upload-dar`): **TIMEOUT** — same `GRPCIOTimeout` as party allocation. The token is valid and the version check succeeded; the gRPC transport never established.
+- **Verdict**: **STOP — needs same `CanUploadDar` right**. Same ticket as party allocation.
+
+### Wallet party ACS (read path)
+- **ACS query** (`POST /v2/state/active-contracts` with `filter+filtersByParty+verbose`): **WORKS** — returned empty result (0 contracts for wallet party). The read path is functional. Shape: returns a JSON array of contracts with `contractId`, `templateId`, `createArguments`.
+- **Packages query** (`GET /v2/packages`): **WORKS** — 108 packages installed on participant. Read-only endpoints function correctly with the bearer token.
+
+### Command submission (write path)
+- **`POST /v2/commands/submit-and-wait`**: Accepts JSON body with `commands`, `commandId`, `actAs`, `readAs`, `submissionId`. When `commands` is empty it returns `MISSING_FIELD`. The endpoint structure is confirmed; pending real template submission once DAR is uploaded.
+
+### Token refresh
+- **Works** — successful refresh to a new access token with TTL 10800s. No refresh rotation observed.
+
+### go-daml evaluation
+- **Version**: `github.com/noders-team/go-daml` v0.7.0 — compiles and links against Go 1.26.0.
+- **Coverage**: Contains `SubmitAndWait`, `FindContractsByTemplate`, `AllocateParty`, `UploadDarFile` — full coverage of the needed operations.
+- **Requires**: gRPC connectivity to ledger-api-grpc:443 (TLS) with bearer token metadata. The gRPC path is blocked from this build environment (GRPCIOTimeout on every attempt with daml CLI).
+- **Verdict**: go-daml lib compiles and has the right APIs, but gRPC connectivity is unverifiable until deployed. If Phase 3 gRPC fails, fall back to JSON API v2 net/http client for all operations.
+- **Phase 3 strategy**: Build with go-daml for command submission + ACS. If gRPC times out in the Fly.io deployment environment too, implement jsonapi.go with net/http as pure fallback. Party allocation, DAR upload, and interface-filtered ACS use the JSON API v2 regardless (go-daml Admin API would need gRPC and separate admin credentials).
+
+### Validator API
+- `POST /api/validator/v0/register` at `https://validator-api-http.validator.hackcanton-01.devnet.naas.noders.services`: unavailable (connection refused or no route). Likely requires different auth or is not exposed externally.
+
+### Scripts created
+- `scripts/get-token.sh` — password grant + refresh, exports `ACCESS_TOKEN`, `REFRESH_TOKEN`, `EXPIRES_IN`
+- `scripts/devnet-spike.py` — comprehensive API exploration script
+- `scripts/e2e-devnet` — Python driver for the full 6-step own-token flow (party IDs and package ID are placeholders; ready to run once party allocation + DAR upload succeed)
+
+## Open actions
+- [ ] File platform support ticket: add `CanCreateParty` + `CanUploadDar` (or `CanUseAdminApi`) rights to user `4bd0d569-91b4-40b5-a0c8-0f9f2ba40631`
+- [ ] Once rights granted: run `scripts/devnet-spike.sh` to allocate 7 parties + upload DAR
+- [ ] Record 7 party IDs in this doc
+- [ ] Run `scripts/e2e-devnet` to execute the full flow, record all updateIds
