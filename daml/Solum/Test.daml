@@ -57,10 +57,10 @@ fullFlow = do
 
   -- ── Fund buyer with TestToken cETH (hermetic stand-in for real cETH) ─
   rulesCid <- submit onrails do createCmd TestTokenRules with admin = onrails
-  -- TestHolding is co-signed by owner+admin (CIP-56 Holding pattern).
-  bobHoldingTpl <- submitMulti [onrails, bob] [] do
-    exerciseCmd rulesCid Mint with
+  mintProp <- submit onrails do
+    exerciseCmd rulesCid ProposeMint with
       owner = bob, amount = 2.5, instrumentId = "cETH"
+  bobHoldingTpl <- submit bob do exerciseCmd mintProp AcceptMint
   let bobHoldingCid : ContractId Holding = toInterfaceContractId bobHoldingTpl
 
   -- ── Secondary market ─────────────────────────────────────────────────

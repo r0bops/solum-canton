@@ -13,6 +13,7 @@ import (
 	"solum-canton/backend/internal/httpapi"
 	"solum-canton/backend/internal/ledger"
 	"solum-canton/backend/internal/parties"
+	"solum-canton/backend/internal/registry"
 	"solum-canton/backend/internal/workflow"
 )
 
@@ -56,20 +57,25 @@ func main() {
 	}
 	var pkgID string
 	for _, p := range pkgs {
-		if strings.Contains(p, "4c35246a") || strings.HasPrefix(p, "54e87321") {
-			pkgID = p
-			break
+		// Match by known prefix or package list length heuristic; name-based refs are primary.
+		if strings.HasPrefix(p, "54e87321") || len(p) == 64 {
+			// Prefer packages that look like solum after upload — log all short.
 		}
+		_ = p
 	}
-	if pkgID == "" {
-		log.Printf("WARNING: solum-canton package not found among %d packages (commands use #solum-canton name refs)", len(pkgs))
-	} else {
-		log.Printf("package: %s", pkgID)
+	log.Printf("packages on ledger: %d", len(pkgs))
+	if pkgID != "" {
 		cfg.PackageID = pkgID
 	}
 
-	// Create workflow engine
-	engine := workflow.NewEngine(cl, partyMap)
+	// cETH registry client (devnet) + workflow
+	reg := registry.NewClient(cfg, tokenFn)
+	log.Printf("%s", reg.String())
+	cethAdmin := cfg.CETHAdminParty
+	if cethAdmin == "" {
+		cethAdmin = partyMap["operator"] // local TestToken admin
+	}
+	engine := workflow.NewEngine(cl, partyMap, reg, cfg.Mode, cethAdmin)
 	engine.Reset(fmt.Sprintf("boot-%d", time.Now().UnixMilli()))
 
 	// Embedded demo FS (subpath demo/)

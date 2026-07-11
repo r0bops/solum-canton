@@ -27,12 +27,13 @@ const PNAME = Object.fromEntries(PARTIES.map(p => [p.id, p.name]));
 const STEPS = [
   {label:'Onboard investors', cap:'KYC credentials for Alice (MX) and Bob (CO)'},
   {label:'Issue shares',      cap:'Primary issuance to Alice and Carol'},
-  {label:'Fund the buyer',    cap:'onRails mints 2.5 cETH to Bob'},
+  {label:'Fund the buyer',    cap:'TestToken / registry mints 2.5 cETH to Bob'},
   {label:'List a slice',      cap:'Alice splits 250 sh and posts a SellOffer'},
   {label:'Commit funds',      cap:'Bob posts a BuyCommitment up to 1.0 cETH'},
-  {label:'Atomic settlement', cap:'One transaction: payment, delivery, audit'},
+  {label:'Atomic settlement', cap:'CIP-56 Match → allocate → Settle (DvP)'},
 ];
 const NUM = ['I','II','III','IV','V','VI'];
+const CETH_TEMPLATES = new Set(['TestHolding', 'CethHolding', 'Token', 'Amulet']);
 
 // ─── State ────────────────────────────────────────────────────────────────
 let stepIdx = 0;          // next step to run (0-based; API is 1-based)
@@ -44,6 +45,8 @@ let log = [];             // {t, msg, updateId?}
 let partyContracts = {};  // partyId → contracts[]
 let loading = false;
 let lastAtomic = null;
+let allocationStatus = 'none';
+let settlementUpdateId = '';
 
 // ─── API helpers ──────────────────────────────────────────────────────────
 async function api(method, path, body) {
@@ -105,6 +108,8 @@ async function boot() {
     const h = await api('GET', '/api/health');
     mode = h.mode || 'local';
     runId = h.runId || '';
+    allocationStatus = h.allocationStatus || 'none';
+    settlementUpdateId = h.settlementUpdateId || '';
     setTagline();
     const parties = await api('GET', '/api/parties');
     if (parties.runId) runId = parties.runId;
@@ -133,10 +138,12 @@ async function runStep(i) {
     const sr = await api('POST', `/api/steps/${i + 1}/run`);
     stepIdx++;
     const uid = sr.updateId || '';
+    if (sr.allocationStatus) allocationStatus = sr.allocationStatus;
+    if (sr.settlementUpdateId) settlementUpdateId = sr.settlementUpdateId;
     log.unshift({ t: new Date().toLocaleTimeString(), msg: sr.message || `Step ${i + 1} completed`, updateId: uid });
     if (i === 5) {
       lastAtomic = [
-        ['Payment',  'cETH — Bob → Alice (change returned to Bob)'],
+        ['Payment',  'CIP-56 Allocation_ExecuteTransfer — cETH Bob → Alice'],
         ['Delivery', '250 sh Class A — Alice → Bob · observer moves CNBV → SFC'],
         ['Audit',    'SettlementRecord delivered to Alice, Bob, CNBV and SFC'],
       ];
@@ -187,6 +194,8 @@ async function resetLedger() {
     stepIdx = 0;
     lastAtomic = null;
     partyContracts = {};
+    allocationStatus = 'none';
+    settlementUpdateId = '';
     log = [{ t: new Date().toLocaleTimeString(), msg: `Reset — runId=${runId}` }];
     setTagline();
     await fetchRoleContracts(activeRole);
@@ -381,9 +390,49 @@ function renderView() {
   }).join('') || `<div class="log-entry">No transactions yet.</div>`;
 }
 
+function renderAllocChip() {
+  const el = document.getElementById('allocChip');
+  if (!el) return;
+  el.className = 'alloc-chip ' + (allocationStatus || 'none');
+  el.textContent = allocationStatus || 'none';
+  const su = document.getElementById('settleUid');
+  if (su) {
+    if (settlementUpdateId) {
+      su.style.display = 'block';
+      su.innerHTML = `<b>settlement updateId</b><code title="${escapeHtml(settlementUpdateId)}">${escapeHtml(settlementUpdateId)}</code>`;
+    } else {
+      su.style.display = 'none';
+      su.innerHTML = '';
+    }
+  }
+}
+
+function renderCethPanel() {
+  const el = document.getElementById('cethPanel');
+  if (!el) return;
+  const list = (partyContracts[activeRole] || []).filter(c => {
+    const t = c.template || (c.templateId || '').split(':').pop();
+    return CETH_TEMPLATES.has(t);
+  });
+  if (!list.length) {
+    el.innerHTML = `<div class="ceth-empty">No cETH holdings visible to this party.</div>`;
+    return;
+  }
+  el.innerHTML = list.map(c => {
+    const args = c.createArguments || {};
+    const amt = args.amount != null ? args.amount : (args.holding && args.holding.amount);
+    const inst = args.instrumentId || (args.holding && args.holding.instrumentId && args.holding.instrumentId.id) || 'cETH';
+    const owner = args.owner || (args.holding && args.holding.owner) || '';
+    const ownerShort = typeof owner === 'string' && owner.includes('::') ? owner.split('::')[0] : owner;
+    return `<div class="ceth-row"><span>${escapeHtml(String(inst))}${ownerShort ? ` · ${escapeHtml(String(ownerShort))}` : ''}</span><span class="amt">${escapeHtml(String(amt))} cETH</span></div>`;
+  }).join('');
+}
+
 function renderAll() {
   renderSteps();
   renderRoles();
+  renderAllocChip();
+  renderCethPanel();
   renderView();
 }
 

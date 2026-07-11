@@ -92,23 +92,55 @@ template TestAllocation
           receiverHoldingCids = [toInterfaceContractId cid]
           meta = emptyMetadata
 
--- | Registry rules: mint + AllocationFactory.
+-- | Propose/accept mint so owner genuinely co-signs the holding.
+template TestMintProposal
+  with
+    admin        : Party
+    owner        : Party
+    amount       : Decimal
+    instrumentId : Text
+  where
+    signatory admin
+    observer owner
+    ensure amount > 0.0
+
+    choice AcceptMint : ContractId TestHolding
+      controller owner
+      do create TestHolding with owner, admin, instrumentId, amount
+
+-- | Registry rules: mint proposal + AllocationFactory.
 template TestTokenRules
   with
     admin : Party
   where
     signatory admin
 
-    -- Owner co-controls so TestHolding (signatory owner+admin) can be created.
-    nonconsuming choice Mint : ContractId TestHolding
+    nonconsuming choice ProposeMint : ContractId TestMintProposal
       with
         owner  : Party
         amount : Decimal
         instrumentId : Text
-      controller admin, owner
+      controller admin
       do
         assertMsg "amount positive" (amount > 0.0)
-        create TestHolding with owner, admin, instrumentId, amount
+        create TestMintProposal with admin, owner, amount, instrumentId
+
+    -- | Template-level allocate for JSON API drivers that cannot easily
+    -- exercise interface choices. Same body as AllocationFactory_Allocate.
+    nonconsuming choice Allocate : ContractId A.Allocation
+      with
+        expectedAdmin    : Party
+        allocation       : A.AllocationSpecification
+        inputHoldingCids : [ContractId H.Holding]
+      controller allocation.transferLeg.sender, admin
+      do
+        assertMsg "expectedAdmin matches" (expectedAdmin == admin)
+        let leg = allocation.transferLeg
+        assertMsg "instrument admin matches factory" (leg.instrumentId.admin == admin)
+        assertMsg "amount positive" (leg.amount > 0.0)
+        assertMsg "at least one input holding" (not $ null inputHoldingCids)
+        _optChange <- consumeHoldings leg.sender inputHoldingCids leg.amount leg.instrumentId
+        toInterfaceContractId <$> create TestAllocation with allocation
 
     interface instance AI.AllocationFactory for TestTokenRules where
       view = AI.AllocationFactoryView with

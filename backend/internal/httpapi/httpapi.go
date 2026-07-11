@@ -104,10 +104,12 @@ func (s *Server) serveDemo(w http.ResponseWriter, r *http.Request) {
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	pkgIDs, err := s.client.ListPackages()
 	status := map[string]interface{}{
-		"status":   "ok",
-		"mode":     string(s.mode),
-		"runId":    s.engine.RunID(),
-		"nextStep": s.engine.NextStep(),
+		"status":             "ok",
+		"mode":               string(s.mode),
+		"runId":              s.engine.RunID(),
+		"nextStep":           s.engine.NextStep(),
+		"allocationStatus":   s.engine.AllocationStatus(),
+		"settlementUpdateId": s.engine.SettlementUpdateID(),
 	}
 	if err != nil {
 		status["ledgerError"] = err.Error()

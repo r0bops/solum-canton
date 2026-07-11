@@ -223,6 +223,20 @@ table.matrix .n{color:#3A423B}
 .cid-copy{background:none;border:1px solid var(--vault-line);color:var(--bone-dim);border-radius:3px;padding:2px 7px;font-size:10px;letter-spacing:.06em;text-transform:uppercase}
 .cid-copy:hover{color:var(--bone);border-color:var(--bronze)}
 .rstep.loading{opacity:.7;border-color:var(--bronze-soft)}
+.alloc-chip-row{display:flex;align-items:center;gap:10px;margin-top:12px}
+.chip-label{font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--bone-dim)}
+.alloc-chip{font-size:11px;padding:4px 10px;border-radius:999px;border:1px solid var(--vault-line);color:var(--bone-dim);letter-spacing:.06em;text-transform:uppercase}
+.alloc-chip.none{opacity:.6}
+.alloc-chip.funded,.alloc-chip.committed{border-color:var(--bronze);color:var(--bronze-soft)}
+.alloc-chip.matched,.alloc-chip.pending{border-color:var(--slate);color:var(--slate)}
+.alloc-chip.allocated{border-color:var(--verdigris);color:var(--verdigris-soft)}
+.alloc-chip.settled{background:rgba(74,122,99,.2);border-color:var(--verdigris);color:var(--verdigris-soft);font-weight:600}
+.settle-uid{margin-top:10px;font-size:11px;color:var(--verdigris-soft);word-break:break-all;line-height:1.45}
+.settle-uid b{color:var(--bone-dim);font-weight:400;display:block;margin-bottom:4px;letter-spacing:.1em;text-transform:uppercase;font-size:10px}
+.ceth-panel{font-size:12px}
+.ceth-row{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px dotted var(--vault-line);color:var(--bone)}
+.ceth-row .amt{color:var(--verdigris-soft);font-weight:600}
+.ceth-empty{color:var(--bone-dim);font-style:italic;font-family:var(--serif-body);font-size:13px;padding:8px 0}
 </style>
 </head>
 <body>
@@ -388,10 +402,20 @@ table.matrix .n{color:#3A423B}
         <h2>Workflow</h2>
         <div class="panel-sub">create → update → transfer → audit</div>
         <div class="rail" id="steps"></div>
+        <div class="alloc-chip-row">
+          <span class="chip-label">allocation</span>
+          <span id="allocChip" class="alloc-chip none">none</span>
+        </div>
+        <div id="settleUid" class="settle-uid" style="display:none"></div>
         <div class="rail-actions">
           <button onclick="runAll()">Run all steps</button>
           <button onclick="resetLedger()">Reset ledger</button>
         </div>
+      </div>
+      <div class="panel" style="margin-top:16px">
+        <h2>cETH holdings</h2>
+        <div class="panel-sub">as seen by the active party</div>
+        <div id="cethPanel" class="ceth-panel"></div>
       </div>
       <div class="panel" style="margin-top:16px">
         <h2>Ledger log</h2>

@@ -77,8 +77,44 @@ Endpoints and auth recipe: see `HACKATHON.md`.
 - Wallet gateway for frontend integration: not running by default on the shared node; ask Kiryl if needed.
 - **Implication for us**: every DAR revision needs a Telegram round-trip — batch model changes and request uploads sparingly (one upload now, one for the Phase 5 CIP-56 settlement DAR).
 
+## Phase 5 CIP-56 settlement (feat/ceth-cip56)
+
+### Local Gate B (verified)
+- `daml test` → `fullFlow: ok` (Match → BuyerAccept → allocate → Settle; privacy assertions hold).
+- Local backend e2e: 6 steps complete; settlement updateId example:
+  `1220cf0ff81dd96c3a7c44ccc13f7c9d1ae2304d0544dfe300a395ee30ad37ce1143`
+- Payment leg uses TestToken (hermetic CIP-56 stand-in). Production path uses real cETH Allocation interfaces.
+
+### DevNet Gate B — BLOCKED pending Rob / operator
+| Prerequisite | Status |
+|---|---|
+| 7 demo party IDs (+ actAs) | **PENDING** — `@mrlp8` Telegram |
+| CIP-56 DAR upload (new package after Phase 5 model) | **PENDING** — one Telegram upload when DAML final |
+| Real cETH test tokens on wallet / bob | **PENDING** — form submitted earlier; not confirmed |
+
+When parties + DAR + cETH are ready:
+1. Put party IDs in `PARTIES_FILE` / this doc.
+2. `LEDGER_MODE=devnet` + registry env (`CETH_REGISTRY_BASE`, `CETH_ADMIN_PARTY`, …).
+3. One-time funding hop: wallet → bob via transfer-factory.
+4. Run step 6; record **settlement updateId** here (tx must show cETH Holding archive/create + ShareHolding transfer + SettlementRecord).
+
+### Token-standard packages (vendored, splice tag 0.6.11)
+See `dars/`. Interfaces: metadata-v1, holding-v1, allocation-v1, allocation-request-v1, allocation-instruction-v1, transfer-instruction-v1.
+
+### Registry endpoints (real cETH)
+- `POST {base}/registry/allocation-instruction/v1/allocation-factory`
+- `POST {base}/registry/allocations/v1/{cid}/choice-contexts/execute-transfer`
+- `POST {base}/registry/transfer-instruction/v1/transfer-factory`
+- Admin party: `rails-cethMain-1-dev::12200b6de051e66bacd250de4bc76292e9d0ef71b478d7c11e49799b8e26f853493e`
+- Instrument id: `cETH`
+
 ## Open actions
-- [ ] Send `@mrlp8` the DAR (`.daml/dist/solum-canton-0.1.0.dar`) + request 7 demo parties with actAs for our user (message drafted)
-- [ ] Stand up the official local Canton Docker stack for Phase 3 development (links in platform materials tab)
+- [ ] Send `@mrlp8` the **Phase 5 CIP-56 DAR** (`.daml/dist/solum-canton-0.1.0.dar` after green local tests) + request 7 demo parties with actAs
 - [ ] Record 7 party IDs in this doc once provisioned
-- [ ] Run `scripts/e2e-devnet` to execute the full flow, record all updateIds
+- [ ] Confirm cETH test tokens arrived (else choose raUSD / CC / TransferInstruction fallback with Rob)
+- [ ] Run DevNet settlement; record settlement updateId below
+
+### Settlement updateIds (DevNet)
+| When | updateId | Notes |
+|---|---|---|
+| — | PENDING | Awaiting parties + DAR + cETH |
