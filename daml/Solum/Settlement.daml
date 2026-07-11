@@ -1,0 +1,253 @@
+-- | Secondary market + CIP-56 settlement.
+--
+-- Flow: SellOffer.Match → SettlementProposal.BuyerAccept → allocate (off-ledger
+-- registry / TestToken factory) → SettlementInstruction.Settle
+--
+-- Settle is one atomic transaction: Allocation_ExecuteTransfer + ShareHolding
+-- TransferTo + SettlementRecord create.
+module Solum.Settlement where
+
+import DA.List (dedup)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, minutes)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV1 (Holding, InstrumentId(..))
+import Splice.Api.Token.AllocationV1
+import Splice.Api.Token.AllocationRequestV1
+
+import Solum.Main (ShareHolding(..), VerifiedInvestor(..), TransferTo(..))
+
+-- ---------------------------------------------------------------------------
+-- Sell offer / buy commitment
+-- ---------------------------------------------------------------------------
+
+-- | Seller lists a position. Visible to operator + seller's regulator only.
+template SellOffer
+  with
+    seller     : Party
+    operator   : Party
+    regulator  : Party
+    holdingCid : ContractId ShareHolding
+    companyId  : Text
+    shareClass : Text
+    amount     : Decimal
+    priceCeth  : Decimal
+  where
+    signatory seller
+    observer operator, regulator
+
+    choice CancelOffer : ()
+      controller seller
+      do pure ()
+
+    -- | Operator matches offer against a BuyCommitment (KYC + price invariants).
+    -- Creates SettlementProposal (signatory operator+seller, observer buyer).
+    -- Payment is NOT executed here — CIP-56 allocate + Settle does DvP.
+    choice Match : ContractId SettlementProposal
+      with
+        commitmentCid : ContractId BuyCommitment
+        sellerKycCid  : ContractId VerifiedInvestor
+        buyerKycCid   : ContractId VerifiedInvestor
+        cethAdmin     : Party
+      controller operator
+      do
+        sellerKyc <- fetch sellerKycCid
+        assertMsg "seller KYC credential invalid"
+          (sellerKyc.investor == seller && sellerKyc.operator == operator)
+
+        commitment <- fetch commitmentCid
+        buyerKyc <- fetch buyerKycCid
+        assertMsg "buyer KYC credential invalid"
+          (buyerKyc.investor == commitment.buyer && buyerKyc.operator == operator)
+
+        assertMsg "operator mismatch" (commitment.operator == operator)
+        assertMsg "company mismatch"  (commitment.companyId == companyId)
+        assertMsg "buyer max price below ask" (commitment.maxPriceCeth >= priceCeth)
+
+        -- Do not archive the commitment here: buyer is sole signatory and is
+        -- not a controller of Match. BuyerAccept archives it with buyer auth.
+        create SettlementProposal with
+          operator
+          seller
+          buyer = commitment.buyer
+          sellerRegulator = regulator
+          buyerRegulator = commitment.regulator
+          holdingCid
+          companyId
+          shareClass
+          shareAmount = amount
+          priceCeth
+          cethAdmin
+          commitmentCid
+
+-- | Buyer intent: max price for a company. No cETH holding locked here.
+template BuyCommitment
+  with
+    buyer        : Party
+    operator     : Party
+    regulator    : Party
+    companyId    : Text
+    maxPriceCeth : Decimal
+  where
+    signatory buyer
+    observer operator, regulator
+
+    choice CancelCommitment : ()
+      controller buyer
+      do pure ()
+
+-- ---------------------------------------------------------------------------
+-- Settlement proposal → instruction (AllocationRequest)
+-- ---------------------------------------------------------------------------
+
+template SettlementProposal
+  with
+    operator        : Party
+    seller          : Party
+    buyer           : Party
+    sellerRegulator : Party
+    buyerRegulator  : Party
+    holdingCid      : ContractId ShareHolding
+    companyId       : Text
+    shareClass      : Text
+    shareAmount     : Decimal
+    priceCeth       : Decimal
+    cethAdmin       : Party
+    commitmentCid   : ContractId BuyCommitment
+  where
+    signatory operator, seller
+    observer buyer
+
+    choice BuyerAccept : ContractId SettlementInstruction
+      controller buyer
+      do
+        -- Consume the matched commitment (buyer is signatory).
+        archive commitmentCid
+        now <- getTime
+        create SettlementInstruction with
+          operator, seller, buyer
+          sellerRegulator, buyerRegulator
+          holdingCid, companyId, shareClass, shareAmount, priceCeth, cethAdmin
+          requestedAt = now
+          allocateBefore = addRelTime now (minutes 20)
+          settleBefore = addRelTime now (minutes 40)
+
+template SettlementInstruction
+  with
+    operator        : Party
+    seller          : Party
+    buyer           : Party
+    sellerRegulator : Party
+    buyerRegulator  : Party
+    holdingCid      : ContractId ShareHolding
+    companyId       : Text
+    shareClass      : Text
+    shareAmount     : Decimal
+    priceCeth       : Decimal
+    cethAdmin       : Party
+    requestedAt     : Time
+    allocateBefore  : Time
+    settleBefore    : Time
+  where
+    signatory operator, seller, buyer
+
+    ensure
+      shareAmount > 0.0 &&
+      priceCeth > 0.0 &&
+      allocateBefore <= settleBefore
+
+    -- | Atomic DvP. Controller operator; body has {operator,seller,buyer}
+    -- authority (= Allocation_ExecuteTransfer controllers).
+    choice Settle : ContractId SettlementRecord
+      with
+        allocationCid : ContractId Allocation
+        holdingCid_   : ContractId Holding
+        extraArgs     : ExtraArgs
+      controller operator
+      do
+        now <- getTime
+        assertMsg "settlement deadline passed" (now < settleBefore)
+
+        let expectedLeg = TransferLeg with
+              sender = buyer
+              receiver = seller
+              amount = priceCeth
+              instrumentId = InstrumentId with admin = cethAdmin, id = "cETH"
+              meta = emptyMetadata
+
+        alloc <- fetch allocationCid
+        let allocView = view @Allocation alloc
+        assertMsg "allocation settlement.executor mismatch"
+          (allocView.allocation.settlement.executor == operator)
+        assertMsg "allocation transferLegId must be payment"
+          (allocView.allocation.transferLegId == "payment")
+        assertMsg "allocation sender must be buyer"
+          (allocView.allocation.transferLeg.sender == buyer)
+        assertMsg "allocation receiver must be seller"
+          (allocView.allocation.transferLeg.receiver == seller)
+        assertMsg "allocation amount must equal priceCeth"
+          (allocView.allocation.transferLeg.amount == priceCeth)
+        assertMsg "allocation instrument admin mismatch"
+          (allocView.allocation.transferLeg.instrumentId.admin == cethAdmin)
+        assertMsg "allocation instrument id must be cETH"
+          (allocView.allocation.transferLeg.instrumentId.id == "cETH")
+        assertMsg "holdingCid must be among allocation holdings when non-empty"
+          ( null allocView.holdingCids || holdingCid_ `elem` allocView.holdingCids )
+
+        -- Payment: CIP-56 Allocation_ExecuteTransfer
+        _ <- exercise allocationCid Allocation_ExecuteTransfer with extraArgs
+
+        -- Delivery: shares seller → buyer
+        _ <- exercise holdingCid TransferTo with
+               newOwner = buyer, newRegulator = buyerRegulator
+
+        -- Audit
+        create SettlementRecord with
+          operator, seller, buyer
+          regulators = dedup [sellerRegulator, buyerRegulator]
+          companyId, shareAmount, priceCeth
+          settledAt = now
+
+    interface instance AllocationRequest for SettlementInstruction where
+      view = AllocationRequestView with
+        settlement = SettlementInfo with
+          executor = operator
+          settlementRef = Reference with
+            id = "solum-settlement"
+            cid = None
+          requestedAt
+          allocateBefore
+          settleBefore
+          meta = emptyMetadata
+        transferLegs = TextMap.fromList
+          [ ("payment", TransferLeg with
+              sender = buyer
+              receiver = seller
+              amount = priceCeth
+              instrumentId = InstrumentId with admin = cethAdmin, id = "cETH"
+              meta = emptyMetadata)
+          ]
+        meta = emptyMetadata
+
+      allocationRequest_RejectImpl _self AllocationRequest_Reject{..} = do
+        assertMsg "only buyer (payment sender) may reject" (actor == buyer)
+        pure ChoiceExecutionMetadata with meta = emptyMetadata
+
+      allocationRequest_WithdrawImpl _self _arg =
+        pure ChoiceExecutionMetadata with meta = emptyMetadata
+
+-- | Immutable trade record for both counterparties and both regulators.
+template SettlementRecord
+  with
+    operator    : Party
+    seller      : Party
+    buyer       : Party
+    regulators  : [Party]
+    companyId   : Text
+    shareAmount : Decimal
+    priceCeth   : Decimal
+    settledAt   : Time
+  where
+    signatory operator
+    observer seller, buyer, regulators

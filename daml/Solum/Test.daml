@@ -1,35 +1,35 @@
--- | End-to-end scenario + privacy assertions.
+-- | End-to-end scenario + privacy assertions (CIP-56 settlement path).
 --
--- Run with:  daml test
--- Or interactively against a sandbox:  daml start / daml script
---
--- The scenario is the full Track 1 workflow:
---   create (issuance) → update (offer/commit) → transfer (DvP settlement)
---   → audit (regulator-scoped records)
---
--- The second half is the part judges should read: explicit queries proving
--- what each party CAN and CANNOT see. This is the demo of Canton's
--- sub-transaction privacy replacing the previous ZK stack.
+-- Flow: onboard → issue → mint TestToken cETH → list → commit → Match →
+-- BuyerAccept → allocate → Settle. Privacy assertions unchanged.
 module Solum.Test where
 
 import DA.Assert ((===))
+import DA.Time (addRelTime, minutes)
 import Daml.Script
-import Solum.Ceth
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV1 (Holding, InstrumentId(..))
+import Splice.Api.Token.AllocationV1
+import Splice.Api.Token.AllocationInstructionV1 qualified as AI
+
 import Solum.Main
+import Solum.Settlement
+import Solum.TestToken
 
 fullFlow : Script ()
 fullFlow = do
   -- ── Parties ──────────────────────────────────────────────────────────
-  operator <- allocateParty "Solum"        -- platform / matching operator
-  onrails  <- allocateParty "onRails"         -- cETH instrument admin (mock)
-  issuer   <- allocateParty "AndesRobotics"   -- private company
-  cnbv     <- allocateParty "CNBV"            -- Mexico regulator
-  sfc      <- allocateParty "SFC"             -- Colombia regulator
-  alice    <- allocateParty "Alice"           -- seller, jurisdiction MX
-  bob      <- allocateParty "Bob"             -- buyer, jurisdiction CO
-  carol    <- allocateParty "Carol"           -- another investor, MX (control)
+  operator <- allocateParty "Solum"
+  onrails  <- allocateParty "onRails"         -- test cETH admin
+  issuer   <- allocateParty "AndesRobotics"
+  cnbv     <- allocateParty "CNBV"
+  sfc      <- allocateParty "SFC"
+  alice    <- allocateParty "Alice"
+  bob      <- allocateParty "Bob"
+  carol    <- allocateParty "Carol"
 
-  -- ── Onboarding (compliance gate) ─────────────────────────────────────
+  -- ── Onboarding ───────────────────────────────────────────────────────
   aliceOb <- submit operator do
     createCmd InvestorOnboarding with
       operator, investor = alice, regulator = cnbv
@@ -42,8 +42,7 @@ fullFlow = do
       jurisdiction = "CO", kycRef = "kyc-bob-001"
   bobKyc <- submit bob do exerciseCmd bobOb AcceptOnboarding
 
-  -- ── Primary issuance (CREATE) ────────────────────────────────────────
-  -- Alice: 1,000 Class A shares. Carol: 500 (control subject for privacy).
+  -- ── Primary issuance ─────────────────────────────────────────────────
   aliceIp <- submit issuer do
     createCmd IssuanceProposal with
       issuer, investor = alice, regulator = cnbv
@@ -56,13 +55,15 @@ fullFlow = do
       companyId = "andes-robotics", shareClass = "A", amount = 500.0
   _carolShares <- submit carol do exerciseCmd carolIp AcceptIssuance
 
-  -- ── Fund the buyer with (mock) cETH ──────────────────────────────────
-  bobMint <- submit onrails do
-    createCmd CethMintProposal with registry = onrails, owner = bob, amount = 2.5, operator
-  bobCeth <- submit bob do exerciseCmd bobMint AcceptCeth
+  -- ── Fund buyer with TestToken cETH (hermetic stand-in for real cETH) ─
+  rulesCid <- submit onrails do createCmd TestTokenRules with admin = onrails
+  -- TestHolding is co-signed by owner+admin (CIP-56 Holding pattern).
+  bobHoldingTpl <- submitMulti [onrails, bob] [] do
+    exerciseCmd rulesCid Mint with
+      owner = bob, amount = 2.5, instrumentId = "cETH"
+  let bobHoldingCid : ContractId Holding = toInterfaceContractId bobHoldingTpl
 
-  -- ── Secondary market (UPDATE) ────────────────────────────────────────
-  -- Alice sells a 250-share slice at 0.8 cETH total.
+  -- ── Secondary market ─────────────────────────────────────────────────
   (slice, _rest) <- submit alice do
     exerciseCmd aliceShares SplitHolding with splitAmount = 250.0
 
@@ -78,20 +79,74 @@ fullFlow = do
       buyer = bob, operator, regulator = sfc
       companyId = "andes-robotics"
       maxPriceCeth = 1.0
-      cethCid = bobCeth
 
-  -- ── Atomic DvP settlement (TRANSFER) ─────────────────────────────────
-  -- One transaction: cETH buyer→seller, shares seller→buyer, audit record.
-  -- submitMulti because ExecuteBuy requires both operator and seller auth.
-  _settlement <- submitMulti [operator, alice] [] do
-    exerciseCmd offer MatchAndSettle with
+  -- Match → SettlementProposal (operator controller; seller is offer signatory)
+  proposal <- submitMulti [operator, alice] [] do
+    exerciseCmd offer Match with
       commitmentCid = commitment
-      sellerKycCid  = aliceKyc
-      buyerKycCid   = bobKyc
+      sellerKycCid = aliceKyc
+      buyerKycCid = bobKyc
+      cethAdmin = onrails
 
-  -- ── AUDIT: privacy assertions (what the demo is really about) ────────
+  -- BuyerAccept → SettlementInstruction (AllocationRequest)
+  instruction : ContractId SettlementInstruction <-
+    submit bob do exerciseCmd proposal BuyerAccept
 
-  -- Bob now owns 250 shares, observed by HIS regulator (SFC), not CNBV.
+  now <- getTime
+  -- Build allocation specification matching SettlementInstruction's AllocationRequest view
+  let settlementInfo = SettlementInfo with
+        executor = operator
+        settlementRef = Reference with id = "solum-settlement", cid = None
+        requestedAt = now
+        allocateBefore = addRelTime now (minutes 20)
+        settleBefore = addRelTime now (minutes 40)
+        meta = emptyMetadata
+  -- Use exact times from the instruction contract via fetch in a script query
+  instrs <- query @SettlementInstruction bob
+  let (instrCid, instr) = case instrs of
+        [(cid, i)] -> (cid, i)
+        _ -> error "expected one SettlementInstruction"
+  instrCid === instruction
+  let settlementInfo' = SettlementInfo with
+        executor = operator
+        settlementRef = Reference with id = "solum-settlement", cid = None
+        requestedAt = instr.requestedAt
+        allocateBefore = instr.allocateBefore
+        settleBefore = instr.settleBefore
+        meta = emptyMetadata
+  let allocSpec = AllocationSpecification with
+        settlement = settlementInfo'
+        transferLegId = "payment"
+        transferLeg = TransferLeg with
+          sender = bob
+          receiver = alice
+          amount = 0.8
+          instrumentId = InstrumentId with admin = onrails, id = "cETH"
+          meta = emptyMetadata
+
+  -- Allocate via TestToken AllocationFactory (buyer as sender)
+  allocResult <- submitMulti [bob, onrails] [] do
+    exerciseCmd (toInterfaceContractId rulesCid : ContractId AI.AllocationFactory)
+      AI.AllocationFactory_Allocate with
+        expectedAdmin = onrails
+        allocation = allocSpec
+        requestedAt = now
+        inputHoldingCids = [bobHoldingCid]
+        extraArgs = ExtraArgs with context = emptyChoiceContext, meta = emptyMetadata
+
+  let allocationCid = case allocResult.output of
+        AI.AllocationInstructionResult_Completed{allocationCid} -> allocationCid
+        _ -> error "expected completed allocation"
+
+  -- Atomic Settle: allocation execute + share transfer + SettlementRecord
+  _settlement <- submitMulti [operator, alice, bob] [] do
+    exerciseCmd instruction Settle with
+      allocationCid
+      holdingCid_ = bobHoldingCid
+      extraArgs = ExtraArgs with context = emptyChoiceContext, meta = emptyMetadata
+
+  -- ── Privacy assertions ───────────────────────────────────────────────
+
   bobHoldings <- query @ShareHolding bob
   case bobHoldings of
     [(_, h)] -> do
@@ -100,43 +155,40 @@ fullFlow = do
       h.regulator === sfc
     _ -> abort "expected exactly one holding for Bob"
 
-  -- Alice keeps 750 and received 0.8 cETH.
   aliceHoldings <- query @ShareHolding alice
   case aliceHoldings of
     [(_, h)] -> h.amount === 750.0
     _ -> abort "expected exactly one holding for Alice"
-  aliceCeth <- query @CethHolding alice
-  case aliceCeth of
-    [(_, c)] -> c.amount === 0.8
-    _ -> abort "expected exactly one cETH position for Alice"
 
-  -- Bob's cETH change came back: 2.5 - 0.8 = 1.7.
-  bobCethAfter <- query @CethHolding bob
+  -- Alice received 0.8 cETH (TestHolding via Allocation_ExecuteTransfer)
+  aliceCeth <- query @TestHolding alice
+  case aliceCeth of
+    [(_, c)] -> do
+      c.amount === 0.8
+      c.instrumentId === "cETH"
+    _ -> abort "expected exactly one cETH TestHolding for Alice"
+
+  -- Bob's change: 2.5 - 0.8 = 1.7
+  bobCethAfter <- query @TestHolding bob
   case bobCethAfter of
     [(_, c)] -> c.amount === 1.7
-    _ -> abort "expected exactly one cETH position for Bob"
+    _ -> abort "expected exactly one cETH TestHolding for Bob (change)"
 
-  -- ✗ Carol (same company, same class, same jurisdiction) sees ONLY her
-  --   own holding. She cannot see Alice's position, Bob's position, the
-  --   offer, or the settlement. No cap table leakage between investors.
+  -- Carol sees only her own holding
   carolHoldings <- query @ShareHolding carol
   case carolHoldings of
     [(_, h)] -> h.owner === carol
     _ -> abort "Carol must see exactly her own holding and nothing else"
-  carolOffers      <- query @SellOffer carol
+  carolOffers <- query @SellOffer carol
   carolOffers === []
   carolSettlements <- query @SettlementRecord carol
   carolSettlements === []
 
-  -- ✓ CNBV (Mexico) sees: Alice's and Carol's holdings (MX positions) and
-  --   the cross-border settlement — because its jurisdiction was touched.
   cnbvHoldings <- query @ShareHolding cnbv
-  length cnbvHoldings === 2   -- Alice's 750 + Carol's 500
+  length cnbvHoldings === 2
   cnbvSettlements <- query @SettlementRecord cnbv
   length cnbvSettlements === 1
 
-  -- ✓ SFC (Colombia) sees: Bob's new 250-share holding and the same
-  --   settlement — and NOT Alice's or Carol's remaining MX positions.
   sfcHoldings <- query @ShareHolding sfc
   case sfcHoldings of
     [(_, h)] -> h.owner === bob
@@ -144,9 +196,7 @@ fullFlow = do
   sfcSettlements <- query @SettlementRecord sfc
   length sfcSettlements === 1
 
-  -- ✗ Neither regulator ever sees the full cap table. Nobody does except
-  --   the issuer (its own company) and the operator (offers it matches).
-  debug "✓ full DvP flow settled atomically in cETH"
+  debug "✓ CIP-56 DvP settled atomically (TestToken cETH stand-in)"
   debug "✓ investor-to-investor privacy holds (Carol sees nothing)"
   debug "✓ each regulator sees exactly its jurisdiction's slice"
   pure ()

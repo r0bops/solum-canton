@@ -1,0 +1,159 @@
+-- | Minimal test-only Holding / Allocation / AllocationFactory implementation
+-- so `daml test` stays hermetic without DevNet cETH.
+--
+-- Cribbed from canton-network/splice token-standard examples (splice-test-token-v1),
+-- stripped to the choices Solum needs: mint, allocate, executeTransfer.
+-- NOT for production — production uses real cETH (onRails CIP-56 registry).
+module Solum.TestToken where
+
+import DA.Optional (isNone, optionalToList)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV1 qualified as H
+import Splice.Api.Token.AllocationV1 qualified as A
+import Splice.Api.Token.AllocationInstructionV1 qualified as AI
+
+-- | Test holding (implements Holding).
+template TestHolding
+  with
+    owner        : Party
+    admin        : Party
+    instrumentId : Text
+    amount       : Decimal
+  where
+    signatory owner, admin
+    ensure amount > 0.0
+
+    interface instance H.Holding for TestHolding where
+      view = H.HoldingView with
+        owner
+        instrumentId = H.InstrumentId with admin, id = instrumentId
+        amount
+        lock = None
+        meta = emptyMetadata
+
+-- | Funded allocation (implements Allocation + Holding for the locked slice).
+template TestAllocation
+  with
+    allocation : A.AllocationSpecification
+  where
+    signatory allocation.transferLeg.sender, allocation.transferLeg.instrumentId.admin
+    observer allocation.settlement.executor
+    ensure allocation.transferLeg.amount > 0.0
+
+    interface instance H.Holding for TestAllocation where
+      view = H.HoldingView with
+        owner = allocation.transferLeg.sender
+        amount = allocation.transferLeg.amount
+        instrumentId = allocation.transferLeg.instrumentId
+        lock = Some H.Lock with
+          holders = [allocation.transferLeg.sender, allocation.transferLeg.instrumentId.admin]
+          expiresAt = Some allocation.settlement.settleBefore
+          expiresAfter = None
+          context = Some ("allocation " <> allocation.transferLegId)
+        meta = emptyMetadata
+
+    interface instance A.Allocation for TestAllocation where
+      view = A.AllocationView with
+        allocation
+        holdingCids = []
+        meta = emptyMetadata
+
+      allocation_withdrawImpl _self _arg = do
+        cid <- create TestHolding with
+          owner = allocation.transferLeg.sender
+          admin = allocation.transferLeg.instrumentId.admin
+          instrumentId = allocation.transferLeg.instrumentId.id
+          amount = allocation.transferLeg.amount
+        pure A.Allocation_WithdrawResult with
+          senderHoldingCids = [toInterfaceContractId cid]
+          meta = emptyMetadata
+
+      allocation_cancelImpl _self _arg = do
+        cid <- create TestHolding with
+          owner = allocation.transferLeg.sender
+          admin = allocation.transferLeg.instrumentId.admin
+          instrumentId = allocation.transferLeg.instrumentId.id
+          amount = allocation.transferLeg.amount
+        pure A.Allocation_CancelResult with
+          senderHoldingCids = [toInterfaceContractId cid]
+          meta = emptyMetadata
+
+      allocation_executeTransferImpl _self _arg = do
+        now <- getTime
+        assertMsg "settleBefore passed" (now < allocation.settlement.settleBefore)
+        cid <- create TestHolding with
+          owner = allocation.transferLeg.receiver
+          admin = allocation.transferLeg.instrumentId.admin
+          instrumentId = allocation.transferLeg.instrumentId.id
+          amount = allocation.transferLeg.amount
+        pure A.Allocation_ExecuteTransferResult with
+          senderHoldingCids = []
+          receiverHoldingCids = [toInterfaceContractId cid]
+          meta = emptyMetadata
+
+-- | Registry rules: mint + AllocationFactory.
+template TestTokenRules
+  with
+    admin : Party
+  where
+    signatory admin
+
+    -- Owner co-controls so TestHolding (signatory owner+admin) can be created.
+    nonconsuming choice Mint : ContractId TestHolding
+      with
+        owner  : Party
+        amount : Decimal
+        instrumentId : Text
+      controller admin, owner
+      do
+        assertMsg "amount positive" (amount > 0.0)
+        create TestHolding with owner, admin, instrumentId, amount
+
+    interface instance AI.AllocationFactory for TestTokenRules where
+      view = AI.AllocationFactoryView with
+        admin
+        meta = emptyMetadata
+
+      allocationFactory_publicFetchImpl _self _arg =
+        pure AI.AllocationFactoryView with admin, meta = emptyMetadata
+
+      allocationFactory_allocateImpl _self arg = do
+        assertMsg "expectedAdmin matches" (arg.expectedAdmin == admin)
+        let alloc = arg.allocation
+        let leg = alloc.transferLeg
+        assertMsg "instrument admin matches factory" (leg.instrumentId.admin == admin)
+        assertMsg "amount positive" (leg.amount > 0.0)
+        assertMsg "at least one input holding" (not $ null arg.inputHoldingCids)
+
+        optChange <- consumeHoldings leg.sender arg.inputHoldingCids leg.amount leg.instrumentId
+        allocCid <- toInterfaceContractId <$> create TestAllocation with allocation = alloc
+        pure AI.AllocationInstructionResult with
+          senderChangeCids = optionalToList optChange
+          output = AI.AllocationInstructionResult_Completed with allocationCid = allocCid
+          meta = emptyMetadata
+
+-- Consume input holdings totaling at least `amount`; return optional change.
+consumeHoldings
+  : Party -> [ContractId H.Holding] -> Decimal -> H.InstrumentId
+  -> Update (Optional (ContractId H.Holding))
+consumeHoldings sender inputCids amount instrumentId = do
+  amounts <- forA inputCids $ \cid -> do
+    h <- fetch cid
+    let v = view h
+    assertMsg "holding owner" (v.owner == sender)
+    assertMsg "holding instrument" (v.instrumentId == instrumentId)
+    assertMsg "holding unlocked" (isNone v.lock)
+    archive cid
+    pure v.amount
+  let total = sum amounts
+  assertMsg "insufficient balance" (total >= amount)
+  let rem = total - amount
+  if rem == 0.0 then pure None
+  else do
+    cid <- create TestHolding with
+      owner = sender
+      admin = instrumentId.admin
+      instrumentId = instrumentId.id
+      amount = rem
+    pure (Some (toInterfaceContractId cid))

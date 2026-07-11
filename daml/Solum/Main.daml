@@ -4,24 +4,9 @@
 --   * A ShareHolding is visible ONLY to: issuer, owner, and the owner's
 --     jurisdiction regulator (observer). Other investors in the same company
 --     cannot see that the contract exists — not the amount, not the owner,
---     not the transaction that created it. No encryption, no ZK circuits,
---     no trusted setup: visibility is a property of the ledger itself.
---   * A SellOffer is visible to seller, operator (for matching) and the
---     seller's regulator. Sellers never see each other's offers.
---   * A SettlementRecord is visible to both counterparties and BOTH
---     jurisdictions' regulators — each regulator sees exactly the trades
---     that touch their jurisdiction, and nothing else. Nobody, including
---     regulators, ever sees the full cap table.
---
--- Roles:
---   operator  — Solum: onboards investors (KYC) and matches orders
---   issuer    — the private company whose shares trade
---   regulator — CNBV / SFC / CVM etc., one per jurisdiction
---   investor  — seller or buyer
+--     not the transaction that created it.
+--   * Secondary-market settlement lives in Solum.Settlement (CIP-56).
 module Solum.Main where
-
-import DA.List (dedup)
-import Solum.Ceth
 
 -- ---------------------------------------------------------------------------
 -- Compliance gate
@@ -60,8 +45,7 @@ template InvestorOnboarding
 -- Primary issuance (create)
 -- ---------------------------------------------------------------------------
 
--- | Equity position in a private company. This replaces the encrypted
--- eERC20 balance from the Avalanche implementation.
+-- | Equity position in a private company.
 template ShareHolding
   with
     issuer     : Party
@@ -75,10 +59,9 @@ template ShareHolding
     observer regulator
     ensure amount > 0.0
 
-    -- | Move ownership. Requires both old and new owner authority — in a
-    -- settlement this is exercised inside the DvP tree where both are in
-    -- scope. The new holding is observed by the BUYER's regulator: the
-    -- position follows the owner's jurisdiction.
+    -- | Move ownership. In settlement this runs inside the DvP tree where
+    -- both old and new owner are in scope. New holding is observed by the
+    -- BUYER's regulator.
     choice TransferTo : ContractId ShareHolding
       with
         newOwner     : Party
@@ -98,8 +81,7 @@ template ShareHolding
         part <- create this with amount = splitAmount
         pure (part, rest)
 
--- | Issuer offers shares; investor accepts. Primary issuance step of the
--- Track 1 workflow (create → update → transfer → audit).
+-- | Issuer offers shares; investor accepts.
 template IssuanceProposal
   with
     issuer     : Party
@@ -116,138 +98,3 @@ template IssuanceProposal
       controller investor
       do create ShareHolding with
            issuer, owner = investor, regulator, companyId, shareClass, amount
-
--- ---------------------------------------------------------------------------
--- Secondary market (update / transfer)
--- ---------------------------------------------------------------------------
-
--- | Seller lists a position. Visible to the operator (who matches) and the
--- seller's regulator. NOT visible to other market participants — there is
--- deliberately no public order book: price discovery happens through the
--- operator, position data never leaks.
-template SellOffer
-  with
-    seller     : Party
-    operator   : Party
-    regulator  : Party                    -- seller's regulator
-    holdingCid : ContractId ShareHolding
-    companyId  : Text
-    shareClass : Text
-    amount     : Decimal
-    priceCeth  : Decimal                  -- total ask, denominated in cETH
-  where
-    signatory seller
-    observer operator, regulator
-
-    choice CancelOffer : ()
-      controller seller
-      do pure ()
-
-    -- | Operator matches this offer against a BuyCommitment and settles
-    -- atomically. Authority composition across the transaction tree:
-    --   root (this choice):  operator (controller) + seller (signatory)
-    --   └─ ExecuteBuy:       operator + seller (controllers) + buyer (signatory)
-    --      ├─ TransferCeth:  needs buyer + seller  ✓
-    --      ├─ TransferTo:    needs seller + buyer  ✓
-    --      └─ SettlementRecord: needs operator ✓
-    -- All three legs are one atomic transaction — DvP with no escrow,
-    -- no bridge, no settlement risk.
-    choice MatchAndSettle : ContractId SettlementRecord
-      with
-        commitmentCid : ContractId BuyCommitment
-        sellerKycCid  : ContractId VerifiedInvestor
-        buyerKycCid   : ContractId VerifiedInvestor
-      controller operator
-      do
-        -- compliance gate: both sides must hold a live KYC credential
-        sellerKyc <- fetch sellerKycCid
-        assertMsg "seller KYC credential invalid"
-          (sellerKyc.investor == seller && sellerKyc.operator == operator)
-
-        commitment <- fetch commitmentCid
-        buyerKyc <- fetch buyerKycCid
-        assertMsg "buyer KYC credential invalid"
-          (buyerKyc.investor == commitment.buyer && buyerKyc.operator == operator)
-
-        -- order matching invariants
-        assertMsg "operator mismatch" (commitment.operator == operator)
-        assertMsg "company mismatch"  (commitment.companyId == companyId)
-        assertMsg "buyer max price below ask" (commitment.maxPriceCeth >= priceCeth)
-
-        exercise commitmentCid ExecuteBuy with
-          seller
-          sellerRegulator = regulator
-          holdingCid
-          shareAmount = amount
-          priceCeth
-
--- | Buyer commits funds up to a max price for a given company. Visible to
--- the operator (matching) and the buyer's regulator. The committed cETH
--- position is referenced, not escrowed — atomicity makes escrow unnecessary.
-template BuyCommitment
-  with
-    buyer        : Party
-    operator     : Party
-    regulator    : Party                 -- buyer's regulator
-    companyId    : Text
-    maxPriceCeth : Decimal
-    cethCid      : ContractId CethHolding
-  where
-    signatory buyer
-    observer operator, regulator
-
-    choice CancelCommitment : ()
-      controller buyer
-      do pure ()
-
-    -- | Settlement body, exercised by the operator from within
-    -- SellOffer.MatchAndSettle. Never call directly outside that tree.
-    choice ExecuteBuy : ContractId SettlementRecord
-      with
-        seller          : Party
-        sellerRegulator : Party
-        holdingCid      : ContractId ShareHolding
-        shareAmount     : Decimal
-        priceCeth       : Decimal
-      controller operator, seller
-      do
-        -- payment leg: buyer's cETH → seller (cETH drives the state change)
-        ceth <- fetch cethCid
-        assertMsg "insufficient cETH balance" (ceth.amount >= priceCeth)
-        assertMsg "cETH position not owned by buyer" (ceth.owner == buyer)
-        _ <- exercise cethCid TransferCeth with
-               newOwner = seller, transferAmount = priceCeth
-
-        -- delivery leg: shares → buyer, visibility moves to buyer's regulator
-        _ <- exercise holdingCid TransferTo with
-               newOwner = buyer, newRegulator = regulator
-
-        -- audit leg: record visible to both counterparties and BOTH
-        -- jurisdictions' regulators — and to no one else
-        now <- getTime
-        create SettlementRecord with
-          operator, seller, buyer
-          regulators = dedup [sellerRegulator, regulator]
-          companyId, shareAmount, priceCeth
-          settledAt = now
-
--- ---------------------------------------------------------------------------
--- Audit (report)
--- ---------------------------------------------------------------------------
-
--- | Immutable trade record. Each regulator sees exactly the settlements
--- touching their jurisdiction — a live, governed disclosure channel that
--- replaces the "auditor decryption key" of the eERC20 design.
-template SettlementRecord
-  with
-    operator    : Party
-    seller      : Party
-    buyer       : Party
-    regulators  : [Party]
-    companyId   : Text
-    shareAmount : Decimal
-    priceCeth   : Decimal
-    settledAt   : Time
-  where
-    signatory operator
-    observer seller, buyer, regulators
