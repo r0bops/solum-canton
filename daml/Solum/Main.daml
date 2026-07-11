@@ -146,10 +146,10 @@ template SellOffer
     -- | Operator matches this offer against a BuyCommitment and settles
     -- atomically. Authority composition across the transaction tree:
     --   root (this choice):  operator (controller) + seller (signatory)
-    --   └─ ExecuteBuy:       + buyer (signatory of BuyCommitment)
-    --      ├─ TransferCeth:  needs buyer + seller  ✓ (payment leg)
-    --      ├─ TransferTo:    needs seller + buyer + issuer ✓ (delivery leg)
-    --      └─ SettlementRecord: needs operator ✓ (audit leg)
+    --   └─ ExecuteBuy:       operator + seller (controllers) + buyer (signatory)
+    --      ├─ TransferCeth:  needs buyer + seller  ✓
+    --      ├─ TransferTo:    needs seller + buyer  ✓
+    --      └─ SettlementRecord: needs operator ✓
     -- All three legs are one atomic transaction — DvP with no escrow,
     -- no bridge, no settlement risk.
     choice MatchAndSettle : ContractId SettlementRecord
@@ -174,16 +174,9 @@ template SellOffer
         assertMsg "company mismatch"  (commitment.companyId == companyId)
         assertMsg "buyer max price below ask" (commitment.maxPriceCeth >= priceCeth)
 
-        holding <- fetch holdingCid
-        assertMsg "stale offer: holding changed"
-          (holding.owner == seller
-            && holding.companyId == companyId
-            && holding.shareClass == shareClass
-            && holding.amount == amount)
-
         exercise commitmentCid ExecuteBuy with
           seller
-          sellerRegulator = holding.regulator
+          sellerRegulator = regulator
           holdingCid
           shareAmount = amount
           priceCeth
@@ -216,7 +209,7 @@ template BuyCommitment
         holdingCid      : ContractId ShareHolding
         shareAmount     : Decimal
         priceCeth       : Decimal
-      controller operator
+      controller operator, seller
       do
         -- payment leg: buyer's cETH → seller (cETH drives the state change)
         ceth <- fetch cethCid

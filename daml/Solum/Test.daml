@@ -58,7 +58,7 @@ fullFlow = do
 
   -- ── Fund the buyer with (mock) cETH ──────────────────────────────────
   bobMint <- submit onrails do
-    createCmd CethMintProposal with registry = onrails, owner = bob, amount = 2.5
+    createCmd CethMintProposal with registry = onrails, owner = bob, amount = 2.5, operator
   bobCeth <- submit bob do exerciseCmd bobMint AcceptCeth
 
   -- ── Secondary market (UPDATE) ────────────────────────────────────────
@@ -82,7 +82,8 @@ fullFlow = do
 
   -- ── Atomic DvP settlement (TRANSFER) ─────────────────────────────────
   -- One transaction: cETH buyer→seller, shares seller→buyer, audit record.
-  _settlement <- submit operator do
+  -- submitMulti because ExecuteBuy requires both operator and seller auth.
+  _settlement <- submitMulti [operator, alice] [] do
     exerciseCmd offer MatchAndSettle with
       commitmentCid = commitment
       sellerKycCid  = aliceKyc

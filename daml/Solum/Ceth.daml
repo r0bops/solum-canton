@@ -10,15 +10,17 @@
 module Solum.Ceth where
 
 -- | A cETH position. `registry` models the instrument administrator
--- (onRails). Both registry and owner sign, mirroring how token-standard
--- holdings require issuer + owner authority.
+-- (onRails). Registry and owner are signatories; operator is an observer
+-- so settlement can see the cETH holding during DvP.
 template CethHolding
   with
     registry : Party   -- instrument admin (onRails in production)
     owner    : Party
     amount   : Decimal
+    operator : Party   -- Solum operator (observer, for settlement visibility)
   where
     signatory registry, owner
+    observer operator
     ensure amount > 0.0
 
     -- | Pay `transferAmount` to `newOwner`, keeping any remainder.
@@ -32,9 +34,10 @@ template CethHolding
       do
         assertMsg "transfer amount must be positive and within balance"
           (transferAmount > 0.0 && transferAmount <= amount)
-        when (transferAmount < amount) do
+        if transferAmount < amount then do
           _ <- create this with amount = amount - transferAmount
           pure ()
+        else pure ()
         create this with owner = newOwner, amount = transferAmount
 
 -- | Registry offers a freshly minted position; owner accepts.
@@ -44,10 +47,11 @@ template CethMintProposal
     registry : Party
     owner    : Party
     amount   : Decimal
+    operator : Party   -- Solum operator for settlement visibility
   where
     signatory registry
     observer owner
 
     choice AcceptCeth : ContractId CethHolding
       controller owner
-      do create CethHolding with registry, owner, amount
+      do create CethHolding with registry, owner, amount, operator
