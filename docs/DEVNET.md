@@ -69,8 +69,16 @@ Endpoints and auth recipe: see `HACKATHON.md`.
 - `scripts/devnet-spike.py` — comprehensive API exploration script
 - `scripts/e2e-devnet` — Python driver for the full 6-step own-token flow (party IDs and package ID are placeholders; ready to run once party allocation + DAR upload succeed)
 
+## Official shared-node process (from Workshop #2, Jul 11)
+- **DAR uploads**: tag `@mrlp8` in the HackCanton Telegram with the DAR file — no self-upload rights are granted to participants.
+- **Party provisioning**: via the Wallet (one party per platform account); extra parties → ask `@mrlp8`.
+- **Debugging**: grab the error/request id from API responses and search Grafana logs.
+- **Local dev**: official Docker compose gives the full Canton stack locally (super validator, synchronizer, validator, wallets, UIs) — links in the platform materials tab.
+- Wallet gateway for frontend integration: not running by default on the shared node; ask Kiryl if needed.
+- **Implication for us**: every DAR revision needs a Telegram round-trip — batch model changes and request uploads sparingly (one upload now, one for the Phase 5 CIP-56 settlement DAR).
+
 ## Open actions
-- [ ] File platform support ticket: add `CanCreateParty` + `CanUploadDar` (or `CanUseAdminApi`) rights to user `4bd0d569-91b4-40b5-a0c8-0f9f2ba40631`
-- [ ] Once rights granted: run `scripts/devnet-spike.sh` to allocate 7 parties + upload DAR
-- [ ] Record 7 party IDs in this doc
+- [ ] Send `@mrlp8` the DAR (`.daml/dist/solum-canton-0.1.0.dar`) + request 7 demo parties with actAs for our user (message drafted)
+- [ ] Stand up the official local Canton Docker stack for Phase 3 development (links in platform materials tab)
+- [ ] Record 7 party IDs in this doc once provisioned
 - [ ] Run `scripts/e2e-devnet` to execute the full flow, record all updateIds
