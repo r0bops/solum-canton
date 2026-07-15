@@ -1,0 +1,12 @@
+{
+  "participant_suffix": "12206baea0d91229578d917fcb1b9c1c5c6dca70330e022a8e9411f7de3f6b29d967",
+  "parties": [
+    {"key": "operator", "id": "solumv2-operator::12206baea0d91229578d917fcb1b9c1c5c6dca70330e022a8e9411f7de3f6b29d967", "role": "operator"},
+    {"key": "issuer", "id": "solumv2-issuer-andes::12206baea0d91229578d917fcb1b9c1c5c6dca70330e022a8e9411f7de3f6b29d967", "role": "issuer"},
+    {"key": "alice", "id": "solumv2-alice::12206baea0d91229578d917fcb1b9c1c5c6dca70330e022a8e9411f7de3f6b29d967", "role": "investor"},
+    {"key": "bob", "id": "solumv2-bob::12206baea0d91229578d917fcb1b9c1c5c6dca70330e022a8e9411f7de3f6b29d967", "role": "investor"},
+    {"key": "carol", "id": "solumv2-carol::12206baea0d91229578d917fcb1b9c1c5c6dca70330e022a8e9411f7de3f6b29d967", "role": "investor"},
+    {"key": "reg_cnbv", "id": "solumv2-reg-cnbv::12206baea0d91229578d917fcb1b9c1c5c6dca70330e022a8e9411f7de3f6b29d967", "role": "regulator"},
+    {"key": "reg_sfc", "id": "solumv2-reg-sfc::12206baea0d91229578d917fcb1b9c1c5c6dca70330e022a8e9411f7de3f6b29d967", "role": "regulator"}
+  ]
+}
