@@ -28,13 +28,15 @@ type Config struct {
 	// Auth (devnet only)
 	KeycloakTokenURL string
 	ClientID         string
+	ClientSecret     string
 	DevNetUsername    string
 	DevNetPassword    string
+	Auth0Audience    string
 
 	// Parties (devnet: loaded from file; local: auto-allocated)
 	PartiesFile string
 
-	// cETH registry (devnet)
+	// cETH registry (devnet — optional)
 	CETHRegistryBase string
 	CETHAdminParty   string
 	CETHInstrumentID string
@@ -85,10 +87,12 @@ func Load() *Config {
 	if cfg.Mode == ModeDevNet {
 		cfg.KeycloakTokenURL = requireEnv("KEYCLOAK_TOKEN_URL")
 		cfg.ClientID = requireEnv("CLIENT_ID")
+		cfg.ClientSecret = os.Getenv("CLIENT_SECRET")
 		cfg.DevNetUsername = requireEnv("DEVNET_USERNAME")
 		cfg.DevNetPassword = requireEnv("DEVNET_PASSWORD")
-		cfg.CETHRegistryBase = requireEnv("CETH_REGISTRY_BASE")
-		cfg.CETHAdminParty = requireEnv("CETH_ADMIN_PARTY")
+		cfg.Auth0Audience = os.Getenv("AUTH0_AUDIENCE")
+		cfg.CETHRegistryBase = os.Getenv("CETH_REGISTRY_BASE")
+		cfg.CETHAdminParty = os.Getenv("CETH_ADMIN_PARTY")
 		cfg.GrpcAddress = requireEnv("GRPC_LEDGER_ADDR")
 		cfg.JSONApiBase = strings.TrimRight(requireEnv("JSON_API_BASE"), "/") + "/v2"
 	}
