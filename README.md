@@ -71,6 +71,17 @@ daml start
 open demo/index.html
 ```
 
+## Devnet quickstart
+
+```bash
+cp .env.example .env   # fill OAuth + ledger endpoints
+cd backend && source ../.env && go run -buildvcs=false ./cmd/solum
+./scripts/e2e-live.sh
+./scripts/verify-visibility.sh
+```
+
+Party IDs live in `config/parties.json`. See `docs/DEVNET.md` for auth modes and troubleshooting.
+
 The test script `Solum.Test:fullFlow` is the fastest way to evaluate the project: it runs issuance → offer → commitment → atomic settlement, then **queries the ledger as each party** and asserts what each one can and cannot see (a third investor sees nothing; each regulator sees only its jurisdiction's slice).
 
 ## Team & infrastructure

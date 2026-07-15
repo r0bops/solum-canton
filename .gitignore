@@ -4,3 +4,12 @@ dist/
 .env
 .commandcode/
 log/
+
+# Local agent/orchestration scratch (not for commits)
+scripts/pathrock-*
+scripts/fleet-*
+scripts/*-prompt.txt
+scripts/*-spec.txt
+scripts/*-dag.txt
+scripts/*-output.txt
+scripts/*-one-liner.txt
