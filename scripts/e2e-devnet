@@ -1,301 +1,283 @@
 #!/usr/bin/env python3
-"""e2e-devnet: full own-token flow on DevNet via the JSON Ledger API v2.
-Assumes: parties already allocated, DAR already uploaded, access token in env.
-Will be driven from the Go backend in Phase 3.
+"""Drive and verify the Solum Go Canton integration harness.
+
+The Go service must already be running. By default this command refuses a
+local ledger so its output cannot accidentally be presented as DevNet proof.
+Use --allow-local only for development smoke tests.
 """
-import os, sys, json, urllib.request, urllib.parse, urllib.error, uuid, time
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from __future__ import annotations
 
-# Load env
-env = {}
-for line in open(os.path.join(REPO, '.env')):
-    line = line.strip()
-    if line and not line.startswith('#'):
-        k, v = line.split('=', 1)
-        env[k] = v
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
 
-TOKEN_URL = 'https://keycloak.naas.noders.services/realms/noders-appsfactory/protocol/openid-connect/token'
-CLIENT_ID = 'web-app-ui-hackcanton-01-devnet'
-JSON_API = 'https://ledger-api-json.participant.hackcanton-01.devnet.naas.noders.services'
+from devnet_common import DevnetError, MAX_RESPONSE_BYTES, load_dotenv
 
-# Party IDs (to be filled once allocated)
-PARTIES = {
-    'operator': 'PENDING_ALLOCATION',
-    'issuer': 'PENDING_ALLOCATION',
-    'alice': 'PENDING_ALLOCATION',
-    'bob': 'PENDING_ALLOCATION',
-    'carol': 'PENDING_ALLOCATION',
-    'reg_cnbv': 'PENDING_ALLOCATION',
-    'reg_sfc': 'PENDING_ALLOCATION',
+
+PARTY_KEYS = (
+    "operator",
+    "fund_manager",
+    "seller",
+    "buyer",
+    "uninvolved_lp",
+    "reg_seller",
+    "reg_buyer",
+    "ceth_registry",
+)
+FULL_RECORD_PARTIES = ("operator", "fund_manager", "seller", "buyer")
+REGULATOR_PARTIES = ("reg_seller", "reg_buyer")
+EXPECTED_STEP_NAMES = (
+    "Initialize eligible positions",
+    "Create directed offer",
+    "Reserve cETH",
+    "Accept private offer",
+    "Record GP consent",
+    "Atomic DvP settlement",
+)
+REQUIRED_SETTLEMENT_FIELDS = {
+    "seller",
+    "buyer",
+    "fundManager",
+    "operator",
+    "cethRegistry",
+    "fundId",
+    "fundName",
+    "assetClass",
+    "units",
+    "totalPriceCeth",
+    "tradeRef",
+    "consentRef",
+    "settledAt",
+}
+FORBIDDEN_REGULATOR_FIELDS = {
+    "fundId",
+    "fundName",
+    "totalPriceCeth",
+    "cethRegistry",
+    "consentRef",
+    "reason",
 }
 
-PACKAGE_ID = 'PENDING_DAR_UPLOAD'  # will be discovered at runtime
 
-def get_token():
-    data = urllib.parse.urlencode({
-        'grant_type': 'password',
-        'client_id': CLIENT_ID,
-        'username': env['DEVNET_USERNAME'],
-        'password': env['DEVNET_PASSWORD'],
-        'scope': 'openid daml_ledger_api offline_access'
-    }).encode()
-    req = urllib.request.Request(TOKEN_URL, data=data,
-        headers={'Content-Type': 'application/x-www-form-urlencoded'})
-    return json.loads(urllib.request.urlopen(req).read())['access_token']
+class HarnessClient:
+    def __init__(self, base_url: str, write_token: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.write_token = write_token
 
-def api(method, path, body=None, content_type='application/json', token=None):
-    at = token or get_token()
-    headers = {'Authorization': f'Bearer {at}', 'Content-Type': content_type}
-    data = json.dumps(body).encode() if body and content_type == 'application/json' else body or None
-    req = urllib.request.Request(f'{JSON_API}{path}', data=data, headers=headers, method=method)
+    def request(self, method: str, path: str) -> Any:
+        headers = {"Accept": "application/json"}
+        if method == "POST":
+            headers["X-Solum-Demo-Command"] = "1"
+        if self.write_token:
+            headers["Authorization"] = f"Bearer {self.write_token}"
+        request = urllib.request.Request(
+            self.base_url + path,
+            data=b"" if method == "POST" else None,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=130) as response:
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as error:
+            detail = error.read(4096).decode("utf-8", errors="replace")
+            raise DevnetError(
+                f"{method} {path} returned HTTP {error.code}: {detail.strip()}"
+            ) from error
+        except urllib.error.URLError as error:
+            raise DevnetError(f"{method} {path} failed: {error.reason}") from error
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise DevnetError(f"{method} {path} response was too large")
+        try:
+            return json.loads(raw) if raw else {}
+        except json.JSONDecodeError as error:
+            raise DevnetError(f"{method} {path} returned invalid JSON") from error
+
+
+def contract_template(contract: dict[str, Any]) -> str:
+    return str(contract.get("template") or contract.get("templateId", "")).split(":")[-1]
+
+
+def trade_contracts(payload: Any, trade_ref: str) -> list[dict[str, Any]]:
+    contracts = payload.get("contracts", []) if isinstance(payload, dict) else []
+    result = []
+    for contract in contracts:
+        if not isinstance(contract, dict):
+            continue
+        arguments = contract.get("createArguments", {})
+        if isinstance(arguments, dict) and arguments.get("tradeRef") == trade_ref:
+            result.append(contract)
+    return result
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise DevnetError(message)
+
+
+def main() -> int:
+    load_dotenv()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--base-url",
+        default=os.environ.get("SOLUM_API_BASE", "http://127.0.0.1:8080"),
+        help="base URL of the running Go harness",
+    )
+    parser.add_argument(
+        "--allow-local",
+        action="store_true",
+        help="allow LEDGER_MODE=local for a development smoke test",
+    )
+    parser.add_argument("--output", type=Path, help="write non-secret JSON evidence")
+    args = parser.parse_args()
+
+    client = HarnessClient(args.base_url, os.environ.get("DEMO_WRITE_TOKEN", ""))
+    health = client.request("GET", "/api/health")
+    mode = health.get("mode") if isinstance(health, dict) else None
+    require(mode in {"local", "devnet"}, "health response has an unknown ledger mode")
+    if mode != "devnet" and not args.allow_local:
+        raise DevnetError(
+            "the harness is using LEDGER_MODE=local; pass --allow-local only for a smoke test"
+        )
+
+    workflow = client.request("GET", "/api/workflow")
+    require(isinstance(workflow, dict), "workflow response was not an object")
+    require(workflow.get("id") == "lp_secondary_closed_simulation", "unexpected workflow id")
+    require(workflow.get("closedSimulation") is True, "workflow must declare closedSimulation")
+    steps = workflow.get("steps", [])
+    require(isinstance(steps, list) and len(steps) == 6, "expected six ledger workflow steps")
+    for number, expected_name in enumerate(EXPECTED_STEP_NAMES, 1):
+        definition = steps[number - 1]
+        require(isinstance(definition, dict), f"workflow step {number} was not an object")
+        require(definition.get("step") == number, f"workflow step {number} has wrong index")
+        require(
+            definition.get("name") == expected_name,
+            f"workflow step {number} is not {expected_name!r}",
+        )
+    token_rail = workflow.get("tokenRail", {})
+    require(isinstance(token_rail, dict), "workflow tokenRail was not an object")
+    require(
+        token_rail.get("harnessModel") == "Solum.Ceth test contracts"
+        and token_rail.get("externalRegistryUsed") is False
+        and token_rail.get("cip56Settlement") is False,
+        "harness must honestly identify the test-cETH rail and inactive CIP-56 adapter",
+    )
+
+    reset = client.request("POST", "/api/demo/reset")
+    require(isinstance(reset, dict), "reset response was not an object")
+    run_value = reset.get("runId")
+    require(isinstance(run_value, str) and bool(run_value), "reset response did not include runId")
+    run_id = run_value
+    require(reset.get("ledgerContractsDeleted") is False, "reset must not delete Canton contracts")
+    trade_ref = "SLM-" + run_id
+
+    step_evidence = []
+    for expected_step in range(1, 7):
+        result = client.request("POST", f"/api/steps/{expected_step}/run")
+        require(isinstance(result, dict), f"step {expected_step} response was not an object")
+        require(result.get("step") == expected_step, f"step {expected_step} returned wrong number")
+        require(
+            result.get("name") == EXPECTED_STEP_NAMES[expected_step - 1],
+            f"step {expected_step} returned an unexpected name",
+        )
+        update_value = result.get("updateId")
+        require(
+            isinstance(update_value, str) and bool(update_value),
+            f"step {expected_step} returned no update ID",
+        )
+        update_id = update_value
+        step_evidence.append(
+            {
+                "step": expected_step,
+                "name": result.get("name"),
+                "updateId": update_id,
+                "ledgerTransactions": result.get("ledgerTransactions"),
+                "atomic": result.get("atomic"),
+            }
+        )
+
+    lenses: dict[str, list[dict[str, Any]]] = {}
+    for key in PARTY_KEYS:
+        payload = client.request("GET", f"/api/ledger/{key}/contracts?runId={run_id}")
+        lenses[key] = trade_contracts(payload, trade_ref)
+
+    for key in FULL_RECORD_PARTIES:
+        current = lenses[key]
+        templates = [contract_template(item) for item in current]
+        require(
+            "SettlementRecord" in templates,
+            f"{key} did not receive the current SettlementRecord",
+        )
+        record = next(item for item in current if contract_template(item) == "SettlementRecord")
+        arguments = record.get("createArguments", {})
+        require(isinstance(arguments, dict), f"{key} SettlementRecord has invalid arguments")
+        missing = sorted(REQUIRED_SETTLEMENT_FIELDS - arguments.keys())
+        require(not missing, f"{key} SettlementRecord is missing: {', '.join(missing)}")
+
+    for key in ("fund_manager", "seller", "buyer"):
+        templates = [contract_template(item) for item in lenses[key]]
+        require(
+            templates == ["SettlementRecord"],
+            f"{key} received unexpected current trade contracts: {templates}",
+        )
+
+    operator_templates = [contract_template(item) for item in lenses["operator"]]
+    require(
+        operator_templates.count("SettlementRecord") == 1
+        and operator_templates.count("RegulatorSettlementReceipt") == 2,
+        "operator must receive one full record and both scoped receipts",
+    )
+
+    for key in REGULATOR_PARTIES:
+        current = lenses[key]
+        templates = [contract_template(item) for item in current]
+        require("SettlementRecord" not in templates, f"{key} leaked the full SettlementRecord")
+        receipts = [item for item in current if contract_template(item) == "RegulatorSettlementReceipt"]
+        require(len(receipts) == 1, f"{key} must receive exactly one current scoped receipt")
+        arguments = receipts[0].get("createArguments", {})
+        require(isinstance(arguments, dict), f"{key} receipt has invalid arguments")
+        leaked = sorted(FORBIDDEN_REGULATOR_FIELDS & arguments.keys())
+        require(not leaked, f"{key} receipt leaked fields: {', '.join(leaked)}")
+
+    require(
+        not lenses["uninvolved_lp"],
+        "uninvolved_lp received a contract carrying the current tradeRef",
+    )
+
+    evidence = {
+        "ledgerMode": mode,
+        "closedSimulation": workflow.get("closedSimulation"),
+        "tokenRail": {
+            "harnessModel": token_rail.get("harnessModel"),
+            "externalRegistryUsed": token_rail.get("externalRegistryUsed"),
+            "cip56Settlement": token_rail.get("cip56Settlement"),
+        },
+        "runId": run_id,
+        "tradeRef": trade_ref,
+        "steps": step_evidence,
+        "privacy": {
+            key: sorted(contract_template(item) for item in contracts)
+            for key, contracts in lenses.items()
+        },
+        "verified": True,
+    }
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+
+    print(json.dumps(evidence, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
     try:
-        resp = urllib.request.urlopen(req)
-        return json.loads(resp.read()) if resp.status != 204 else {}
-    except urllib.error.HTTPError as e:
-        body = e.read().decode()
-        print(f"  API ERROR {e.code}: {body[:300]}", file=sys.stderr)
-        raise
-
-def discover_package():
-    """Find solum-canton package id."""
-    pkgs = api('GET', '/v2/packages')
-    pids = pkgs.get('packageIds', pkgs.get('packages', []))
-    for p in pids:
-        if 'solum' in p.lower():
-            return p
-    # Fallback: would need to compute from DAR
-    return None
-
-def acs_query(token, party, template_name=None):
-    """Query active contracts for a party, optionally filtered by template."""
-    # template filter is suffix on filterByParty
-    body = {
-        "filterByParty": party,
-        "filter": {"filtersByParty": {party: {}}},
-        "verbose": True
-    }
-    return api('POST', '/v2/state/active-contracts', body=body, token=token)
-
-def submit_command(token, act_as, commands, command_id=None, submission_id=None):
-    """Submit and wait for a command transaction."""
-    cid = command_id or str(uuid.uuid4())
-    sid = submission_id or str(uuid.uuid4())
-    body = {
-        "commands": commands,
-        "commandId": cid,
-        "actAs": list(act_as),
-        "readAs": [],
-        "submissionId": sid
-    }
-    return api('POST', '/v2/commands/submit-and-wait', body=body, token=token)
-
-def make_create(module, template, args):
-    """Build a create command."""
-    # Template-id format: "#packageId:ModuleName:TemplateName"
-    tid = f"#{PACKAGE_ID}:{module}:{template}"
-    return {
-        "create": {
-            "templateId": tid,
-            "createArguments": {"fields": args}
-        }
-    }
-
-def make_exercise(module, template, contract_id, choice, args):
-    """Build an exercise command."""
-    tid = f"#{PACKAGE_ID}:{module}:{template}"
-    return {
-        "exercise": {
-            "templateId": tid,
-            "contractId": contract_id,
-            "choice": choice,
-            "choiceArgument": {"fields": args}
-        }
-    }
-
-# ============================================================================
-# Steps
-# ============================================================================
-
-def step1_onboard(token, operator):
-    """Onboard Alice and Bob (create InvestorOnboarding → AcceptOnboarding)."""
-    print("Step 1: Onboarding...")
-    results = {}
-    
-    for who, investor in [('alice', PARTIES['alice']), ('bob', PARTIES['bob'])]:
-        regulator = PARTIES['reg_cnbv'] if who == 'alice' else PARTIES['reg_sfc']
-        jur = 'MX' if who == 'alice' else 'CO'
-        
-        # Create InvestorOnboarding
-        cmd = make_create('Solum.Main', 'InvestorOnboarding', [
-            ('operator', {'party': operator}),
-            ('investor', {'party': investor}),
-            ('regulator', {'party': regulator}),
-            ('jurisdiction', jur),
-            ('kycRef', f'kyc-{who}-001'),
-        ])
-        r = submit_command(token, [operator], [cmd])
-        onboard_cid = r['transaction']['events'][0]['created']['contractId']
-        
-        # AcceptOnboarding
-        cmd = make_exercise('Solum.Main', 'InvestorOnboarding', onboard_cid, 'AcceptOnboarding', [])
-        r = submit_command(token, [investor], [cmd])
-        kyc_cid = r['transaction']['events'][0]['created']['contractId']
-        results[f'{who}_kyc_cid'] = kyc_cid
-        print(f"  {who} onboarded, KYC cid={kyc_cid}")
-    
-    return results
-
-def step2_issuance(token, issuer, alice, alice_reg, carol):
-    """Issue shares to Alice and Carol."""
-    print("Step 2: Primary issuance...")
-    results = {}
-    
-    def issue(investor, regulator, amount):
-        cmd = make_create('Solum.Main', 'IssuanceProposal', [
-            ('issuer', {'party': issuer}),
-            ('investor', {'party': investor}),
-            ('regulator', {'party': regulator}),
-            ('companyId', 'andes-robotics'),
-            ('shareClass', 'A'),
-            ('amount', str(amount)),
-        ])
-        r = submit_command(token, [issuer], [cmd])
-        prop_cid = r['transaction']['events'][0]['created']['contractId']
-        
-        cmd = make_exercise('Solum.Main', 'IssuanceProposal', prop_cid, 'AcceptIssuance', [])
-        r = submit_command(token, [investor], [cmd])
-        return r['transaction']['events'][0]['created']['contractId']
-    
-    results['alice_holding_cid'] = issue(alice, alice_reg, 1000.0)
-    results['carol_holding_cid'] = issue(carol, alice_reg, 500.0)
-    print(f"  Alice: {results['alice_holding_cid']}")
-    print(f"  Carol: {results['carol_holding_cid']}")
-    return results
-
-def step3_fund_buyer(token, onrails, operator, bob):
-    """Mint mock cETH for Bob."""
-    print("Step 3: Fund Bob with mock cETH...")
-    cmd = make_create('Solum.Ceth', 'CethMintProposal', [
-        ('registry', {'party': onrails}),
-        ('owner', {'party': bob}),
-        ('amount', '2.5'),
-        ('operator', {'party': operator}),
-    ])
-    r = submit_command(token, [onrails], [cmd])
-    mint_cid = r['transaction']['events'][0]['created']['contractId']
-    
-    cmd = make_exercise('Solum.Ceth', 'CethMintProposal', mint_cid, 'AcceptCeth', [])
-    r = submit_command(token, [bob], [cmd])
-    ceth_cid = r['transaction']['events'][0]['created']['contractId']
-    print(f"  Bob cETH: {ceth_cid}")
-    return ceth_cid
-
-def step4_market(token, alice, alice_reg, operator, bob, bob_reg, alice_holding_cid, bob_ceth_cid):
-    """Create sell offer and buy commitment."""
-    print("Step 4: Secondary market setup...")
-    results = {}
-    
-    # Split holding
-    cmd = make_exercise('Solum.Main', 'ShareHolding', alice_holding_cid, 'SplitHolding', [
-        ('splitAmount', '250.0'),
-    ])
-    r = submit_command(token, [alice], [cmd])
-    events = r['transaction']['events']
-    # SplitHolding returns (part, rest); part = first created
-    slice_cid = events[0]['created']['contractId']
-    print(f"  Split slice: {slice_cid}")
-    
-    # Sell offer
-    cmd = make_create('Solum.Main', 'SellOffer', [
-        ('seller', {'party': alice}),
-        ('operator', {'party': operator}),
-        ('regulator', {'party': alice_reg}),
-        ('holdingCid', {'contractId': slice_cid}),
-        ('companyId', 'andes-robotics'),
-        ('shareClass', 'A'),
-        ('amount', '250.0'),
-        ('priceCeth', '0.8'),
-    ])
-    r = submit_command(token, [alice], [cmd])
-    results['offer_cid'] = r['transaction']['events'][0]['created']['contractId']
-    print(f"  Offer: {results['offer_cid']}")
-    
-    # Buy commitment
-    cmd = make_create('Solum.Main', 'BuyCommitment', [
-        ('buyer', {'party': bob}),
-        ('operator', {'party': operator}),
-        ('regulator', {'party': bob_reg}),
-        ('companyId', 'andes-robotics'),
-        ('maxPriceCeth', '1.0'),
-        ('cethCid', {'contractId': bob_ceth_cid}),
-    ])
-    r = submit_command(token, [bob], [cmd])
-    results['commitment_cid'] = r['transaction']['events'][0]['created']['contractId']
-    print(f"  Commitment: {results['commitment_cid']}")
-    return results
-
-def step5_settle(token, operator, alice, offer_cid, commitment_cid, alice_kyc_cid, bob_kyc_cid):
-    """Match and settle."""
-    print("Step 5: Atomic DvP settlement...")
-    cmd = make_exercise('Solum.Main', 'SellOffer', offer_cid, 'MatchAndSettle', [
-        ('commitmentCid', {'contractId': commitment_cid}),
-        ('sellerKycCid', {'contractId': alice_kyc_cid}),
-        ('buyerKycCid', {'contractId': bob_kyc_cid}),
-    ])
-    r = submit_command(token, [operator, alice], [cmd])
-    settlement_cid = r['transaction']['events'][0]['created']['contractId']
-    tx_id = r['transaction'].get('updateId', r['transaction'].get('transactionId', '?'))
-    print(f"  Settlement: {settlement_cid}, tx: {tx_id}")
-    return {'settlement_cid': settlement_cid, 'updateId': tx_id}
-
-def main():
-    global PACKAGE_ID
-    
-    print("=== Solum e2e DevNet ===")
-    token = get_token()
-    
-    # Discover package
-    PACKAGE_ID = discover_package()
-    if not PACKAGE_ID:
-        # Use known prefix heuristic - will be set after DAR upload
-        print("ERROR: solum-canton package not found on ledger. Upload DAR first.", file=sys.stderr)
-        sys.exit(1)
-    print(f"Package: {PACKAGE_ID}\n")
-    
-    # Check parties
-    for k, v in PARTIES.items():
-        if v == 'PENDING_ALLOCATION':
-            print(f"ERROR: Party '{k}' not allocated yet.", file=sys.stderr)
-            sys.exit(1)
-    
-    op = PARTIES['operator']
-    issuer = PARTIES['issuer']
-    
-    # Run flow
-    r1 = step1_onboard(token, op)
-    r2 = step2_issuance(token, issuer, PARTIES['alice'], PARTIES['reg_cnbv'], PARTIES['carol'])
-    r3 = step3_fund_buyer(token, op, op, PARTIES['bob'])
-    r4 = step4_market(token, PARTIES['alice'], PARTIES['reg_cnbv'], op, PARTIES['bob'], PARTIES['reg_sfc'], r2['alice_holding_cid'], r3)
-    r5 = step5_settle(token, op, PARTIES['alice'], r4['offer_cid'], r4['commitment_cid'], r1['alice_kyc_cid'], r1['bob_kyc_cid'])
-    
-    # Verify visibility
-    print("\n=== Visibility Verification ===")
-    print(f"  Settlement cid: {r5['settlement_cid']}")
-    print(f"  UpdateId: {r5['updateId']}")
-    
-    for who, party in [('alice', PARTIES['alice']), ('bob', PARTIES['bob']), ('carol', PARTIES['carol']), ('cnbv', PARTIES['reg_cnbv']), ('sfc', PARTIES['reg_sfc'])]:
-        acs = acs_query(token, party)
-        n = len(acs)
-        templates = set()
-        for c in acs:
-            tid = c.get('templateId', c.get('template_id', '?'))
-            if isinstance(tid, str):
-                templates.add(tid.split(':')[-1] if ':' in tid else tid)
-        print(f"  {who}: {n} contracts — {sorted(templates)}")
-    
-    print("\n=== DONE ===")
-    print("Settlement updateId:", r5['updateId'])
-
-if __name__ == '__main__':
-    main()
+        raise SystemExit(main())
+    except DevnetError as error:
+        print(f"e2e verification failed: {error}", file=sys.stderr)
+        raise SystemExit(1) from error

@@ -1,0 +1,44 @@
+{
+  "parties": [
+    {
+      "key": "operator",
+      "id": "REPLACE_OPERATOR_PARTY_ID",
+      "role": "Operator"
+    },
+    {
+      "key": "fund_manager",
+      "id": "REPLACE_FUND_MANAGER_PARTY_ID",
+      "role": "GP"
+    },
+    {
+      "key": "seller",
+      "id": "REPLACE_SELLER_PARTY_ID",
+      "role": "Seller"
+    },
+    {
+      "key": "buyer",
+      "id": "REPLACE_BUYER_PARTY_ID",
+      "role": "Buyer"
+    },
+    {
+      "key": "uninvolved_lp",
+      "id": "REPLACE_UNINVOLVED_LP_PARTY_ID",
+      "role": "Control participant"
+    },
+    {
+      "key": "reg_seller",
+      "id": "REPLACE_SELLER_REGULATOR_PARTY_ID",
+      "role": "Regulator"
+    },
+    {
+      "key": "reg_buyer",
+      "id": "REPLACE_BUYER_REGULATOR_PARTY_ID",
+      "role": "Regulator"
+    },
+    {
+      "key": "ceth_registry",
+      "id": "REPLACE_TEST_CETH_REGISTRY_PARTY_ID",
+      "role": "Test infrastructure"
+    }
+  ]
+}
