@@ -14,3 +14,10 @@ __pycache__/
 config/parties.json
 .commandcode/
 log/
+
+# local working notes (not part of the project)
+AGENTS.md
+CLAUDE.md
+HACKATHON.md
+docs/SUBMISSION_CHECKLIST.md
+reference.png
