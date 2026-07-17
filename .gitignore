@@ -1,6 +1,16 @@
 .daml/
 node_modules/
+.next/
+playwright-report/
+test-results/
+tmp/
 dist/
+*.tsbuildinfo
+__pycache__/
+*.py[cod]
 .env
+.env.*
+!.env.example
+config/parties.json
 .commandcode/
 log/

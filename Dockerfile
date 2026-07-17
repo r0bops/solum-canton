@@ -1,26 +1,32 @@
-# Solum — multi-stage build producing a static Go binary with embedded demo UI.
-# Build from repo root: docker build -t solum .
-
-# ── stage 1: Go binary ─────────────────────────────────────────────────────
-FROM golang:1.25-bookworm AS gobuild
-WORKDIR /src
-COPY backend/go.mod backend/go.sum ./backend/
-WORKDIR /src/backend
-RUN go mod download
-WORKDIR /src
-COPY backend ./backend
-COPY demo ./demo
-# Embed path is backend/cmd/solum/demo (keep in sync with repo-root demo/)
-RUN mkdir -p backend/cmd/solum/demo && cp demo/index.html demo/app.js backend/cmd/solum/demo/
-WORKDIR /src/backend
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/solum ./cmd/solum
-
-# ── stage 2: runtime (static binary, no libc) ──────────────────────────────
-FROM gcr.io/distroless/static-debian12:nonroot
+# Production image for the audited Next.js landing page and product workspace.
+FROM node:22-alpine AS dependencies
 WORKDIR /app
-COPY --from=gobuild /out/solum /app/solum
-ENV PORT=8080
-ENV LEDGER_MODE=local
-EXPOSE 8080
-USER nonroot:nonroot
-ENTRYPOINT ["/app/solum"]
+COPY package.json package-lock.json ./
+RUN npm ci
+
+FROM node:22-alpine AS builder
+WORKDIR /app
+ARG NEXT_PUBLIC_SITE_URL=http://localhost:3000
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV NEXT_PUBLIC_SITE_URL=$NEXT_PUBLIC_SITE_URL
+COPY --from=dependencies /app/node_modules ./node_modules
+COPY . .
+RUN npm run build
+
+FROM node:22-alpine AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV HOSTNAME=0.0.0.0
+ENV PORT=3000
+
+RUN addgroup --system --gid 1001 nodejs && adduser --system --uid 1001 --ingroup nodejs nextjs
+COPY --from=builder --chown=nextjs:nodejs /app/public ./public
+COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
+COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
+
+USER nextjs
+EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:3000/api/health || exit 1
+CMD ["node", "server.js"]
