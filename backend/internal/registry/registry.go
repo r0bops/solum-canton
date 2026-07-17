@@ -2,43 +2,59 @@ package registry
 
 import (
 	"fmt"
-	"net/http"
-	"time"
 
 	"solum-canton/backend/internal/config"
 )
 
-// Client wraps the cETH registry HTTP API (devnet only).
+// Client describes the token rail used by the Go integration harness. The
+// current closed-simulation flow exercises Solum.Ceth test contracts on whichever
+// Canton ledger is configured; it does not call an external CIP-56 registry.
 type Client struct {
-	cfg        *config.Config
-	httpClient *http.Client
+	cfg *config.Config
+}
+
+type Profile struct {
+	LedgerMode                 config.Mode `json:"ledgerMode"`
+	InstrumentID               string      `json:"instrumentId"`
+	HarnessModel               string      `json:"harnessModel"`
+	ExternalRegistryConfigured bool        `json:"externalRegistryConfigured"`
+	ExternalRegistryUsed       bool        `json:"externalRegistryUsed"`
+	CIP56Settlement            bool        `json:"cip56Settlement"`
+	Note                       string      `json:"note"`
 }
 
 func NewClient(cfg *config.Config) *Client {
-	return &Client{
-		cfg:        cfg,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
-	}
+	return &Client{cfg: cfg}
 }
 
-// IsConfigured returns true if the cETH registry is available (devnet mode only).
+// IsConfigured reports whether future external-registry connection metadata
+// is present. It does not imply the current harness uses that registry.
 func (c *Client) IsConfigured() bool {
-	return c.cfg.Mode == config.ModeDevNet && c.cfg.CETHRegistryBase != ""
+	return c.cfg.Mode == config.ModeDevNet &&
+		c.cfg.CETHRegistryBase != "" && c.cfg.CETHAdminParty != ""
 }
 
-// GetRegistryBase returns the base URL for registry calls.
 func (c *Client) GetRegistryBase() string {
 	return c.cfg.CETHRegistryBase
 }
 
-// GetAdminParty returns the cETH admin party ID.
 func (c *Client) GetAdminParty() string {
 	return c.cfg.CETHAdminParty
 }
 
-func (c *Client) String() string {
-	if !c.IsConfigured() {
-		return "cETH registry: NOT CONFIGURED (local mode)"
+func (c *Client) Profile() Profile {
+	return Profile{
+		LedgerMode:                 c.cfg.Mode,
+		InstrumentID:               c.cfg.CETHInstrumentID,
+		HarnessModel:               "Solum.Ceth test contracts",
+		ExternalRegistryConfigured: c.IsConfigured(),
+		ExternalRegistryUsed:       false,
+		CIP56Settlement:            false,
+		Note:                       "Closed simulation: the harness proves atomic ledger state changes with the local test-cETH model; production CIP-56/onRails integration is not active.",
 	}
-	return fmt.Sprintf("cETH: %s (admin: %s)", c.cfg.CETHRegistryBase, c.cfg.CETHAdminParty)
+}
+
+func (c *Client) String() string {
+	profile := c.Profile()
+	return fmt.Sprintf("%s (%s; external registry used=%t)", profile.HarnessModel, profile.LedgerMode, profile.ExternalRegistryUsed)
 }

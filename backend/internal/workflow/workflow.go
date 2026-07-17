@@ -3,40 +3,68 @@ package workflow
 import (
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
 	"solum-canton/backend/internal/ledger"
 )
 
-// Engine drives the 6-step demo flow against known parties via JSON API.
+const (
+	fundID             = "GEFI-2019"
+	fundName           = "Growth Equity Fund I"
+	assetClass         = "Private Equity"
+	initialFundUnits   = "25000.0"
+	offeredFundUnits   = "12500.0"
+	initialBuyerCeth   = "25000.0"
+	totalPriceCeth     = "18125.0"
+	sellerJurisdiction = "US-CA"
+	buyerJurisdiction  = "UK-FCA"
+)
+
+// Engine drives the closed LP-secondary workflow against known Canton
+// parties. It stores only contract IDs needed to continue the current
+// session; Canton remains the source of truth for committed contracts.
 type Engine struct {
 	mu      sync.Mutex
+	metaMu  sync.RWMutex
+	logMu   sync.RWMutex
 	client  *ledger.Client
-	parties map[string]string // key → party id
+	parties map[string]string
 
 	runID      string
-	nextStep   int // 1..7 (7 = all done)
+	nextStep   int // 1..7 (7 = complete)
 	logEntries []LogEntry
+	tradeRef   string
 
-	// CIDs produced by steps (required by later steps)
-	aliceKycCID     string
-	bobKycCID       string
-	aliceHoldingCID string
-	carolHoldingCID string
-	bobCethCID      string
-	sliceCID        string
-	offerCID        string
-	commitCID       string
-	settlementCID   string
+	fundProposalCID       string
+	buyerCredentialCID    string
+	cethMintProposalCID   string
+	sellerFundInterestCID string
+	buyerCethHoldingCID   string
+	cethReservationCID    string
+	directedOfferCID      string
+	transferRequestCID    string
+	approvedTransferCID   string
+	settlementCID         string
+	regulatorReceiptCIDs  []string
 }
 
 type StepResult struct {
-	Step             int                     `json:"step"`
-	Name             string                  `json:"name"`
-	UpdateID         string                  `json:"updateId"`
-	CreatedContracts []ledger.ActiveContract `json:"createdContracts,omitempty"`
-	Message          string                  `json:"message,omitempty"`
+	Step               int                     `json:"step"`
+	Name               string                  `json:"name"`
+	UpdateID           string                  `json:"updateId"`
+	LedgerTransactions int                     `json:"ledgerTransactions"`
+	Atomic             bool                    `json:"atomic"`
+	CreatedContracts   []ledger.ActiveContract `json:"createdContracts,omitempty"`
+	ArchivedContracts  []string                `json:"archivedContracts,omitempty"`
+	Settlement         *SettlementArtifacts    `json:"settlement,omitempty"`
+	Message            string                  `json:"message,omitempty"`
+}
+
+type SettlementArtifacts struct {
+	Record            ledger.ActiveContract   `json:"record"`
+	RegulatorReceipts []ledger.ActiveContract `json:"regulatorReceipts"`
 }
 
 type LogEntry struct {
@@ -46,51 +74,161 @@ type LogEntry struct {
 	Time     string `json:"time,omitempty"`
 }
 
-var stepNames = map[int]string{
-	1: "Onboard investors",
-	2: "Issue shares",
-	3: "Fund the buyer",
-	4: "List a slice",
-	5: "Commit funds",
-	6: "Atomic settlement",
+type StepDefinition struct {
+	Step               int    `json:"step"`
+	Name               string `json:"name"`
+	LedgerAction       string `json:"ledgerAction"`
+	Controller         string `json:"controller"`
+	LedgerTransactions int    `json:"ledgerTransactions"`
+	Atomic             bool   `json:"atomic"`
+}
+
+var stepDefinitions = []StepDefinition{
+	{
+		Step: 1, Name: "Initialize eligible positions",
+		LedgerAction:       "Accept FundInterestProposal and CethMintProposal; issue InvestorCredential",
+		Controller:         "Fund manager, seller, buyer, operator, and test cETH registry",
+		LedgerTransactions: 2,
+		Atomic:             false,
+	},
+	{
+		Step: 2, Name: "Create directed offer",
+		LedgerAction:       "FundInterest.CreateDirectedOffer",
+		Controller:         "Seller",
+		LedgerTransactions: 1,
+		Atomic:             true,
+	},
+	{
+		Step: 3, Name: "Reserve cETH",
+		LedgerAction:       "CethHolding.ReserveCeth",
+		Controller:         "Buyer",
+		LedgerTransactions: 1,
+		Atomic:             true,
+	},
+	{
+		Step: 4, Name: "Accept private offer",
+		LedgerAction:       "DirectedOffer.AcceptOffer",
+		Controller:         "Buyer",
+		LedgerTransactions: 1,
+		Atomic:             true,
+	},
+	{
+		Step: 5, Name: "Record GP consent",
+		LedgerAction:       "TransferRequest.ApproveTransfer",
+		Controller:         "Fund manager",
+		LedgerTransactions: 1,
+		Atomic:             true,
+	},
+	{
+		Step: 6, Name: "Atomic DvP settlement",
+		LedgerAction:       "ApprovedTransfer.SettleAtomically",
+		Controller:         "Solum operator",
+		LedgerTransactions: 1,
+		Atomic:             true,
+	},
+}
+
+// ResetResult describes the in-memory workflow session reset. A reset never
+// archives or deletes contracts that were already committed to Canton.
+type ResetResult struct {
+	RunID         string
+	PreviousRunID string
+}
+
+type Status struct {
+	RunID    string
+	NextStep int
+	TradeRef string
+}
+
+type StepOrderError struct {
+	Expected int
+	Got      int
+}
+
+func (e *StepOrderError) Error() string {
+	return fmt.Sprintf("expected step %d, got %d", e.Expected, e.Got)
 }
 
 func NewEngine(client *ledger.Client, parties map[string]string) *Engine {
+	partiesCopy := make(map[string]string, len(parties))
+	for key, party := range parties {
+		partiesCopy[key] = party
+	}
 	return &Engine{
-		client:     client,
-		parties:    parties,
-		nextStep:   1,
-		logEntries: make([]LogEntry, 0),
+		client:               client,
+		parties:              partiesCopy,
+		nextStep:             1,
+		logEntries:           make([]LogEntry, 0),
+		regulatorReceiptCIDs: make([]string, 0),
 	}
 }
 
-func (e *Engine) Parties() map[string]string { return e.parties }
-func (e *Engine) RunID() string              { return e.runID }
-func (e *Engine) NextStep() int              { return e.nextStep }
+func Definitions() []StepDefinition {
+	definitions := make([]StepDefinition, len(stepDefinitions))
+	copy(definitions, stepDefinitions)
+	return definitions
+}
 
-func (e *Engine) Reset(runID string) {
+func (e *Engine) Parties() map[string]string {
+	parties := make(map[string]string, len(e.parties))
+	for key, party := range e.parties {
+		parties[key] = party
+	}
+	return parties
+}
+
+func (e *Engine) RunID() string {
+	e.metaMu.RLock()
+	defer e.metaMu.RUnlock()
+	return e.runID
+}
+
+func (e *Engine) NextStep() int {
+	e.metaMu.RLock()
+	defer e.metaMu.RUnlock()
+	return e.nextStep
+}
+
+func (e *Engine) Status() Status {
+	e.metaMu.RLock()
+	defer e.metaMu.RUnlock()
+	return Status{RunID: e.runID, NextStep: e.nextStep, TradeRef: e.tradeRef}
+}
+
+func (e *Engine) ResetSession(runID string) ResetResult {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.metaMu.Lock()
+	defer e.metaMu.Unlock()
+
+	previousRunID := e.runID
 	e.runID = runID
 	e.nextStep = 1
-	e.aliceKycCID = ""
-	e.bobKycCID = ""
-	e.aliceHoldingCID = ""
-	e.carolHoldingCID = ""
-	e.bobCethCID = ""
-	e.sliceCID = ""
-	e.offerCID = ""
-	e.commitCID = ""
+	e.tradeRef = "SLM-" + runID
+	e.fundProposalCID = ""
+	e.buyerCredentialCID = ""
+	e.cethMintProposalCID = ""
+	e.sellerFundInterestCID = ""
+	e.buyerCethHoldingCID = ""
+	e.cethReservationCID = ""
+	e.directedOfferCID = ""
+	e.transferRequestCID = ""
+	e.approvedTransferCID = ""
 	e.settlementCID = ""
+	e.regulatorReceiptCIDs = []string{}
+	e.logMu.Lock()
 	e.logEntries = []LogEntry{{
-		Text: fmt.Sprintf("Reset — runId=%s", runID),
-		Time: time.Now().Format("15:04:05"),
+		Text: "LP-secondary workflow session initialized; existing Canton contracts were not archived",
+		Time: time.Now().UTC().Format("15:04:05Z"),
 	}}
+	e.logMu.Unlock()
+	return ResetResult{RunID: runID, PreviousRunID: previousRunID}
 }
 
 func (e *Engine) LogEntries() []LogEntry {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.logMu.RLock()
+	defer e.logMu.RUnlock()
 	return append([]LogEntry{}, e.logEntries...)
 }
 
@@ -98,312 +236,419 @@ func (e *Engine) ExecuteStep(step int) (StepResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if step < 1 || step > 6 {
-		return StepResult{}, fmt.Errorf("step must be 1-6")
+	if step < 1 || step > len(stepDefinitions) {
+		return StepResult{}, fmt.Errorf("step must be 1-%d", len(stepDefinitions))
 	}
-	if step != e.nextStep {
-		return StepResult{}, fmt.Errorf("expected step %d, got %d", e.nextStep, step)
+	e.metaMu.RLock()
+	expectedStep := e.nextStep
+	e.metaMu.RUnlock()
+	if step != expectedStep {
+		return StepResult{}, &StepOrderError{Expected: expectedStep, Got: step}
 	}
 
-	e.appendLog(step, fmt.Sprintf("Step %d started: %s", step, stepNames[step]), "")
+	definition := stepDefinitions[step-1]
+	e.appendLog(step, fmt.Sprintf("Step %d started: %s", step, definition.Name), "")
 
 	var (
-		sr  StepResult
-		err error
+		result StepResult
+		err    error
 	)
 	switch step {
 	case 1:
-		sr, err = e.step1Onboard()
+		result, err = e.step1InitializePositions()
 	case 2:
-		sr, err = e.step2Issue()
+		result, err = e.step2CreateDirectedOffer()
 	case 3:
-		sr, err = e.step3Fund()
+		result, err = e.step3ReserveCeth()
 	case 4:
-		sr, err = e.step4List()
+		result, err = e.step4AcceptOffer()
 	case 5:
-		sr, err = e.step5Commit()
+		result, err = e.step5ApproveTransfer()
 	case 6:
-		sr, err = e.step6Settle()
+		result, err = e.step6SettleAtomically()
 	}
 	if err != nil {
 		e.appendLog(step, fmt.Sprintf("Step %d FAILED: %v", step, err), "")
 		return StepResult{}, err
 	}
 
+	e.metaMu.Lock()
 	e.nextStep = step + 1
-	e.appendLog(step, sr.Message, sr.UpdateID)
-	log.Printf("[step%d] OK updateId=%s", step, sr.UpdateID)
-	return sr, nil
+	e.metaMu.Unlock()
+	e.appendLog(step, result.Message, result.UpdateID)
+	log.Printf("[step%d] OK updateId=%s", step, result.UpdateID)
+	return result, nil
+}
+
+func (e *Engine) appendLog(step int, text, updateID string) {
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+	e.logEntries = append(e.logEntries, LogEntry{
+		Step:     step,
+		Text:     text,
+		UpdateID: updateID,
+		Time:     time.Now().UTC().Format("15:04:05Z"),
+	})
 }
 
 func (e *Engine) p(key string) string {
 	return e.parties[key]
 }
 
-func (e *Engine) appendLog(step int, text, updateID string) {
-	e.logEntries = append(e.logEntries, LogEntry{
-		Step:     step,
-		Text:     text,
-		UpdateID: updateID,
-		Time:     time.Now().Format("15:04:05"),
-	})
-}
+func (e *Engine) step1InitializePositions() (StepResult, error) {
+	operator := e.p("operator")
+	fundManager := e.p("fund_manager")
+	seller := e.p("seller")
+	buyer := e.p("buyer")
+	sellerRegulator := e.p("reg_seller")
+	buyerRegulator := e.p("reg_buyer")
+	cethRegistry := e.p("ceth_registry")
 
-func (e *Engine) step1Onboard() (StepResult, error) {
-	op, alice, bob := e.p("operator"), e.p("alice"), e.p("bob")
-	cnbv, sfc := e.p("reg_cnbv"), e.p("reg_sfc")
-	tid := e.client.TemplateID("Solum.Main", "InvestorOnboarding")
+	created := make([]ledger.ActiveContract, 0, 5)
+	archived := make([]string, 0, 2)
+	updateIDs := make([]string, 0, 2)
+	ledgerTransactions := 0
 
-	// Alice KYC
-	tx, err := e.client.SubmitCommands([]string{op}, []map[string]interface{}{
-		ledger.CreateCommand(tid, map[string]interface{}{
-			"operator": op, "investor": alice, "regulator": cnbv,
-			"jurisdiction": "MX", "kycRef": "kyc-alice-001",
-		}),
-	})
-	if err != nil {
-		return StepResult{}, fmt.Errorf("create alice onboarding: %w", err)
+	setupComplete := e.fundProposalCID != "" && e.buyerCredentialCID != "" && e.cethMintProposalCID != ""
+	setupEmpty := e.fundProposalCID == "" && e.buyerCredentialCID == "" && e.cethMintProposalCID == ""
+	if !setupComplete && !setupEmpty {
+		return StepResult{}, fmt.Errorf("incomplete setup state; reset the workflow session")
 	}
-	obCID := tx.Created[0].ContractID
-	tx, err = e.client.SubmitCommands([]string{alice}, []map[string]interface{}{
-		ledger.ExerciseCommand(tid, obCID, "AcceptOnboarding", nil),
-	})
-	if err != nil {
-		return StepResult{}, fmt.Errorf("alice AcceptOnboarding: %w", err)
-	}
-	e.aliceKycCID = firstCreatedOf(tx, "VerifiedInvestor")
-	aliceUpdate := tx.UpdateID
 
-	// Bob KYC
-	tx, err = e.client.SubmitCommands([]string{op}, []map[string]interface{}{
-		ledger.CreateCommand(tid, map[string]interface{}{
-			"operator": op, "investor": bob, "regulator": sfc,
-			"jurisdiction": "CO", "kycRef": "kyc-bob-001",
-		}),
-	})
-	if err != nil {
-		return StepResult{}, fmt.Errorf("create bob onboarding: %w", err)
-	}
-	obCID = tx.Created[0].ContractID
-	tx, err = e.client.SubmitCommands([]string{bob}, []map[string]interface{}{
-		ledger.ExerciseCommand(tid, obCID, "AcceptOnboarding", nil),
-	})
-	if err != nil {
-		return StepResult{}, fmt.Errorf("bob AcceptOnboarding: %w", err)
-	}
-	e.bobKycCID = firstCreatedOf(tx, "VerifiedInvestor")
+	if setupEmpty {
+		proposalTID := e.client.TemplateID("Solum.Main", "FundInterestProposal")
+		credentialTID := e.client.TemplateID("Solum.Main", "InvestorCredential")
+		mintTID := e.client.TemplateID("Solum.Ceth", "CethMintProposal")
+		validUntil := time.Now().UTC().Add(7 * 24 * time.Hour).Format(time.RFC3339Nano)
 
-	return StepResult{
-		Step: 1, Name: stepNames[1], UpdateID: aliceUpdate + "," + tx.UpdateID,
-		CreatedContracts: tx.Created,
-		Message:          "KYC credentials issued — Alice (MX), Bob (CO)",
-	}, nil
-}
-
-func (e *Engine) step2Issue() (StepResult, error) {
-	issuer, alice, carol := e.p("issuer"), e.p("alice"), e.p("carol")
-	cnbv := e.p("reg_cnbv")
-	tid := e.client.TemplateID("Solum.Main", "IssuanceProposal")
-
-	issue := func(investor string, amount string) (string, string, error) {
-		tx, err := e.client.SubmitCommands([]string{issuer}, []map[string]interface{}{
-			ledger.CreateCommand(tid, map[string]interface{}{
-				"issuer": issuer, "investor": investor, "regulator": cnbv,
-				"companyId": "andes-robotics", "shareClass": "A", "amount": amount,
-			}),
-		})
+		tx, err := e.client.SubmitCommands(
+			[]string{fundManager, operator, buyer, cethRegistry},
+			[]map[string]interface{}{
+				ledger.CreateCommand(proposalTID, map[string]interface{}{
+					"fundManager": fundManager, "owner": seller,
+					"ownerRegulator": sellerRegulator, "ownerJurisdiction": sellerJurisdiction,
+					"operator": operator, "cethRegistry": cethRegistry,
+					"fundId": fundID, "fundName": fundName, "assetClass": assetClass,
+					"units": initialFundUnits,
+				}),
+				ledger.CreateCommand(credentialTID, map[string]interface{}{
+					"operator": operator, "investor": buyer, "regulator": buyerRegulator,
+					"jurisdiction":  buyerJurisdiction,
+					"credentialRef": "KYC-" + e.tradeRef, "validUntil": validUntil,
+				}),
+				ledger.CreateCommand(mintTID, map[string]interface{}{
+					"registry": cethRegistry, "owner": buyer, "amount": initialBuyerCeth,
+				}),
+			},
+		)
 		if err != nil {
-			return "", "", err
+			return StepResult{}, fmt.Errorf("create initial LP-secondary positions: %w", err)
 		}
-		propCID := tx.Created[0].ContractID
-		tx, err = e.client.SubmitCommands([]string{investor}, []map[string]interface{}{
-			ledger.ExerciseCommand(tid, propCID, "AcceptIssuance", nil),
-		})
+
+		proposal, err := requireCreatedOf(tx, "FundInterestProposal")
 		if err != nil {
-			return "", "", err
+			return StepResult{}, err
 		}
-		return firstCreatedOf(tx, "ShareHolding"), tx.UpdateID, nil
+		credential, err := requireCreatedOf(tx, "InvestorCredential")
+		if err != nil {
+			return StepResult{}, err
+		}
+		mintProposal, err := requireCreatedOf(tx, "CethMintProposal")
+		if err != nil {
+			return StepResult{}, err
+		}
+		e.fundProposalCID = proposal.ContractID
+		e.buyerCredentialCID = credential.ContractID
+		e.cethMintProposalCID = mintProposal.ContractID
+		created = append(created, tx.Created...)
+		archived = append(archived, tx.Archived...)
+		updateIDs = append(updateIDs, tx.UpdateID)
+		ledgerTransactions++
 	}
 
-	var err error
-	var updateID string
-	e.aliceHoldingCID, updateID, err = issue(alice, "1000.0")
-	if err != nil {
-		return StepResult{}, fmt.Errorf("issue alice: %w", err)
+	positionsComplete := e.sellerFundInterestCID != "" && e.buyerCethHoldingCID != ""
+	positionsEmpty := e.sellerFundInterestCID == "" && e.buyerCethHoldingCID == ""
+	if !positionsComplete && !positionsEmpty {
+		return StepResult{}, fmt.Errorf("incomplete accepted-position state; reset the workflow session")
 	}
-	e.carolHoldingCID, _, err = issue(carol, "500.0")
-	if err != nil {
-		return StepResult{}, fmt.Errorf("issue carol: %w", err)
+	if positionsEmpty {
+		proposalTID := e.client.TemplateID("Solum.Main", "FundInterestProposal")
+		mintTID := e.client.TemplateID("Solum.Ceth", "CethMintProposal")
+		tx, err := e.client.SubmitCommands(
+			[]string{seller, buyer},
+			[]map[string]interface{}{
+				ledger.ExerciseCommand(proposalTID, e.fundProposalCID, "AcceptFundInterest", nil),
+				ledger.ExerciseCommand(mintTID, e.cethMintProposalCID, "AcceptCeth", nil),
+			},
+		)
+		if err != nil {
+			return StepResult{}, fmt.Errorf("accept fund interest and test cETH: %w", err)
+		}
+
+		interest, err := requireCreatedOf(tx, "FundInterest")
+		if err != nil {
+			return StepResult{}, err
+		}
+		cethHolding, err := requireCreatedOf(tx, "CethHolding")
+		if err != nil {
+			return StepResult{}, err
+		}
+		e.sellerFundInterestCID = interest.ContractID
+		e.buyerCethHoldingCID = cethHolding.ContractID
+		created = append(created, tx.Created...)
+		archived = append(archived, tx.Archived...)
+		updateIDs = append(updateIDs, tx.UpdateID)
+		ledgerTransactions++
 	}
 
 	return StepResult{
-		Step: 2, Name: stepNames[2], UpdateID: updateID,
-		Message: "AndesRobotics issues 1,000 sh → Alice · 500 sh → Carol",
+		Step: 1, Name: stepDefinitions[0].Name,
+		UpdateID: strings.Join(updateIDs, ","), LedgerTransactions: ledgerTransactions,
+		Atomic: false, CreatedContracts: created,
+		ArchivedContracts: archived,
+		Message:           "Seller accepted 25,000 Growth Equity Fund I units; buyer credential and 25,000 test cETH established",
 	}, nil
 }
 
-func (e *Engine) step3Fund() (StepResult, error) {
-	// Mock cETH registry = operator (local stand-in for onRails)
-	registry, op, bob := e.p("operator"), e.p("operator"), e.p("bob")
-	tid := e.client.TemplateID("Solum.Ceth", "CethMintProposal")
-
-	tx, err := e.client.SubmitCommands([]string{registry}, []map[string]interface{}{
-		ledger.CreateCommand(tid, map[string]interface{}{
-			"registry": registry, "owner": bob, "amount": "2.5", "operator": op,
+func (e *Engine) step2CreateDirectedOffer() (StepResult, error) {
+	if e.sellerFundInterestCID == "" {
+		return StepResult{}, fmt.Errorf("seller has no available fund interest; run step 1 first")
+	}
+	tid := e.client.TemplateID("Solum.Main", "FundInterest")
+	tx, err := e.client.SubmitCommands([]string{e.p("seller")}, []map[string]interface{}{
+		ledger.ExerciseCommand(tid, e.sellerFundInterestCID, "CreateDirectedOffer", map[string]interface{}{
+			"tradeRef": e.tradeRef, "chosenBuyer": e.p("buyer"),
+			"buyerRegulator": e.p("reg_buyer"), "buyerJurisdiction": buyerJurisdiction,
+			"offeredUnits": offeredFundUnits, "totalPriceCeth": totalPriceCeth,
 		}),
 	})
 	if err != nil {
-		return StepResult{}, fmt.Errorf("mint proposal: %w", err)
+		return StepResult{}, fmt.Errorf("FundInterest.CreateDirectedOffer: %w", err)
 	}
-	mintCID := tx.Created[0].ContractID
-	tx, err = e.client.SubmitCommands([]string{bob}, []map[string]interface{}{
-		ledger.ExerciseCommand(tid, mintCID, "AcceptCeth", nil),
+	offer, err := requireCreatedOf(tx, "DirectedOffer")
+	if err != nil {
+		return StepResult{}, fmt.Errorf("FundInterest.CreateDirectedOffer: %w", err)
+	}
+	e.directedOfferCID = offer.ContractID
+	if remainder, ok := createdOf(tx, "FundInterest"); ok {
+		e.sellerFundInterestCID = remainder.ContractID
+	} else {
+		e.sellerFundInterestCID = ""
+	}
+
+	return singleTransactionResult(2, tx,
+		"Seller directed 12,500 fund units to one buyer; no listing or broadcast was created"), nil
+}
+
+func (e *Engine) step3ReserveCeth() (StepResult, error) {
+	if e.buyerCethHoldingCID == "" {
+		return StepResult{}, fmt.Errorf("buyer has no spendable test cETH; run step 1 first")
+	}
+	tid := e.client.TemplateID("Solum.Ceth", "CethHolding")
+	tx, err := e.client.SubmitCommands([]string{e.p("buyer")}, []map[string]interface{}{
+		ledger.ExerciseCommand(tid, e.buyerCethHoldingCID, "ReserveCeth", map[string]interface{}{
+			"tradeRef": e.tradeRef, "seller": e.p("seller"),
+			"fundManager": e.p("fund_manager"), "operator": e.p("operator"),
+			"reserveAmount": totalPriceCeth,
+		}),
 	})
 	if err != nil {
-		return StepResult{}, fmt.Errorf("AcceptCeth: %w", err)
+		return StepResult{}, fmt.Errorf("CethHolding.ReserveCeth: %w", err)
 	}
-	e.bobCethCID = firstCreatedOf(tx, "CethHolding")
+	reservation, err := requireCreatedOf(tx, "CethReservation")
+	if err != nil {
+		return StepResult{}, fmt.Errorf("CethHolding.ReserveCeth: %w", err)
+	}
+	e.cethReservationCID = reservation.ContractID
+	if remainder, ok := createdOf(tx, "CethHolding"); ok {
+		e.buyerCethHoldingCID = remainder.ContractID
+	} else {
+		e.buyerCethHoldingCID = ""
+	}
 
+	return singleTransactionResult(3, tx,
+		"Buyer reserved 18,125 test cETH for this bilateral transfer"), nil
+}
+
+func (e *Engine) step4AcceptOffer() (StepResult, error) {
+	if e.directedOfferCID == "" || e.cethReservationCID == "" || e.buyerCredentialCID == "" {
+		return StepResult{}, fmt.Errorf("offer, cETH reservation, or buyer credential missing; run prior steps")
+	}
+	tid := e.client.TemplateID("Solum.Main", "DirectedOffer")
+	tx, err := e.client.SubmitCommands([]string{e.p("buyer")}, []map[string]interface{}{
+		ledger.ExerciseCommand(tid, e.directedOfferCID, "AcceptOffer", map[string]interface{}{
+			"reservationCid":     e.cethReservationCID,
+			"buyerCredentialCid": e.buyerCredentialCID,
+		}),
+	})
+	if err != nil {
+		return StepResult{}, fmt.Errorf("DirectedOffer.AcceptOffer: %w", err)
+	}
+	request, err := requireCreatedOf(tx, "TransferRequest")
+	if err != nil {
+		return StepResult{}, fmt.Errorf("DirectedOffer.AcceptOffer: %w", err)
+	}
+	if _, err := requireCreatedOf(tx, "CommittedCeth"); err != nil {
+		return StepResult{}, fmt.Errorf("DirectedOffer.AcceptOffer: %w", err)
+	}
+	e.transferRequestCID = request.ContractID
+	e.directedOfferCID = ""
+	e.cethReservationCID = ""
+
+	return singleTransactionResult(4, tx,
+		"Buyer eligibility was verified and reserved cETH became committed to the transfer request"), nil
+}
+
+func (e *Engine) step5ApproveTransfer() (StepResult, error) {
+	if e.transferRequestCID == "" {
+		return StepResult{}, fmt.Errorf("transfer request missing; run step 4 first")
+	}
+	tid := e.client.TemplateID("Solum.Main", "TransferRequest")
+	tx, err := e.client.SubmitCommands([]string{e.p("fund_manager")}, []map[string]interface{}{
+		ledger.ExerciseCommand(tid, e.transferRequestCID, "ApproveTransfer", map[string]interface{}{
+			"consentRef": "GP-CONSENT-" + e.runID,
+		}),
+	})
+	if err != nil {
+		return StepResult{}, fmt.Errorf("TransferRequest.ApproveTransfer: %w", err)
+	}
+	approved, err := requireCreatedOf(tx, "ApprovedTransfer")
+	if err != nil {
+		return StepResult{}, fmt.Errorf("TransferRequest.ApproveTransfer: %w", err)
+	}
+	e.approvedTransferCID = approved.ContractID
+	e.transferRequestCID = ""
+
+	return singleTransactionResult(5, tx,
+		"Fund manager recorded explicit on-ledger consent; both assets remain locked"), nil
+}
+
+func (e *Engine) step6SettleAtomically() (StepResult, error) {
+	if e.approvedTransferCID == "" {
+		return StepResult{}, fmt.Errorf("approved transfer missing; run step 5 first")
+	}
+	tid := e.client.TemplateID("Solum.Main", "ApprovedTransfer")
+	tx, err := e.client.SubmitCommands([]string{e.p("operator")}, []map[string]interface{}{
+		ledger.ExerciseCommand(tid, e.approvedTransferCID, "SettleAtomically", nil),
+	})
+	if err != nil {
+		return StepResult{}, fmt.Errorf("ApprovedTransfer.SettleAtomically: %w", err)
+	}
+
+	record, err := requireCreatedOf(tx, "SettlementRecord")
+	if err != nil {
+		return StepResult{}, fmt.Errorf("ApprovedTransfer.SettleAtomically: %w", err)
+	}
+	if err := validateSettlementRecord(record); err != nil {
+		return StepResult{}, fmt.Errorf("ApprovedTransfer.SettleAtomically: %w", err)
+	}
+	receipts := createdAllOf(tx, "RegulatorSettlementReceipt")
+	expectedReceiptCount := 1
+	if e.p("reg_seller") != e.p("reg_buyer") {
+		expectedReceiptCount = 2
+	}
+	if len(receipts) != expectedReceiptCount {
+		return StepResult{}, fmt.Errorf("ApprovedTransfer.SettleAtomically: expected %d scoped regulator receipts, got %d", expectedReceiptCount, len(receipts))
+	}
+	expectedScopes := map[string]string{e.p("reg_seller"): sellerJurisdiction}
+	expectedScopes[e.p("reg_buyer")] = buyerJurisdiction
+	seenScopes := make(map[string]bool, len(receipts))
+	for _, receipt := range receipts {
+		if err := validateScopedReceipt(receipt); err != nil {
+			return StepResult{}, fmt.Errorf("ApprovedTransfer.SettleAtomically: %w", err)
+		}
+		regulator := fmt.Sprint(receipt.CreateArguments["regulator"])
+		expectedJurisdiction, ok := expectedScopes[regulator]
+		if !ok || fmt.Sprint(receipt.CreateArguments["jurisdiction"]) != expectedJurisdiction {
+			return StepResult{}, fmt.Errorf("ApprovedTransfer.SettleAtomically: unexpected regulator receipt scope")
+		}
+		if seenScopes[regulator] {
+			return StepResult{}, fmt.Errorf("ApprovedTransfer.SettleAtomically: duplicate regulator receipt scope")
+		}
+		seenScopes[regulator] = true
+	}
+	e.settlementCID = record.ContractID
+	e.regulatorReceiptCIDs = make([]string, 0, len(receipts))
+	for _, receipt := range receipts {
+		e.regulatorReceiptCIDs = append(e.regulatorReceiptCIDs, receipt.ContractID)
+	}
+	e.approvedTransferCID = ""
+
+	result := singleTransactionResult(6, tx,
+		fmt.Sprintf("Atomic DvP settled 12,500 fund units against 18,125 test cETH; %d jurisdiction-scoped receipts emitted", len(receipts)))
+	result.Settlement = &SettlementArtifacts{
+		Record: record, RegulatorReceipts: receipts,
+	}
+	return result, nil
+}
+
+func singleTransactionResult(step int, tx *ledger.TxResult, message string) StepResult {
 	return StepResult{
-		Step: 3, Name: stepNames[3], UpdateID: tx.UpdateID,
-		CreatedContracts: tx.Created,
-		Message:          "onRails mints 2.5 cETH → Bob",
-	}, nil
+		Step: step, Name: stepDefinitions[step-1].Name,
+		UpdateID: tx.UpdateID, LedgerTransactions: 1, Atomic: true,
+		CreatedContracts: tx.Created, ArchivedContracts: tx.Archived, Message: message,
+	}
 }
 
-func (e *Engine) step4List() (StepResult, error) {
-	alice, op, cnbv := e.p("alice"), e.p("operator"), e.p("reg_cnbv")
-	holdTID := e.client.TemplateID("Solum.Main", "ShareHolding")
-	offerTID := e.client.TemplateID("Solum.Main", "SellOffer")
-
-	if e.aliceHoldingCID == "" {
-		return StepResult{}, fmt.Errorf("no alice holding — run step 2 first")
+func createdOf(tx *ledger.TxResult, shortName string) (ledger.ActiveContract, bool) {
+	if tx == nil {
+		return ledger.ActiveContract{}, false
 	}
-
-	// Split 250 from Alice's 1000
-	tx, err := e.client.SubmitCommands([]string{alice}, []map[string]interface{}{
-		ledger.ExerciseCommand(holdTID, e.aliceHoldingCID, "SplitHolding", map[string]interface{}{
-			"splitAmount": "250.0",
-		}),
-	})
-	if err != nil {
-		return StepResult{}, fmt.Errorf("SplitHolding: %w", err)
-	}
-	// SplitHolding creates rest then part — second ShareHolding is the slice
-	var sliceCID, restCID string
-	for _, c := range tx.Created {
-		if c.ShortTemplate() == "ShareHolding" {
-			amt := fmt.Sprint(c.CreateArguments["amount"])
-			if amt == "250.0" || amt == "250" {
-				sliceCID = c.ContractID
-			} else {
-				restCID = c.ContractID
-			}
+	for _, contract := range tx.Created {
+		if contract.ShortTemplate() == shortName && contract.ContractID != "" {
+			return contract, true
 		}
 	}
-	if sliceCID == "" && len(tx.Created) >= 2 {
-		// Fallback: part is typically last
-		sliceCID = tx.Created[len(tx.Created)-1].ContractID
-		restCID = tx.Created[0].ContractID
-	}
-	if sliceCID == "" {
-		return StepResult{}, fmt.Errorf("could not identify slice from split events")
-	}
-	e.sliceCID = sliceCID
-	e.aliceHoldingCID = restCID // remaining 750
-
-	// SellOffer on the slice
-	tx, err = e.client.SubmitCommands([]string{alice}, []map[string]interface{}{
-		ledger.CreateCommand(offerTID, map[string]interface{}{
-			"seller": alice, "operator": op, "regulator": cnbv,
-			"holdingCid": sliceCID,
-			"companyId":  "andes-robotics", "shareClass": "A",
-			"amount": "250.0", "priceCeth": "0.8",
-		}),
-	})
-	if err != nil {
-		return StepResult{}, fmt.Errorf("SellOffer: %w", err)
-	}
-	e.offerCID = tx.Created[0].ContractID
-
-	return StepResult{
-		Step: 4, Name: stepNames[4], UpdateID: tx.UpdateID,
-		CreatedContracts: tx.Created,
-		Message:          "Alice lists 250 sh at 0.8 cETH — visible to Solum + CNBV only",
-	}, nil
+	return ledger.ActiveContract{}, false
 }
 
-func (e *Engine) step5Commit() (StepResult, error) {
-	bob, op, sfc := e.p("bob"), e.p("operator"), e.p("reg_sfc")
-	tid := e.client.TemplateID("Solum.Main", "BuyCommitment")
-
-	if e.bobCethCID == "" {
-		return StepResult{}, fmt.Errorf("no bob cETH — run step 3 first")
+func createdAllOf(tx *ledger.TxResult, shortName string) []ledger.ActiveContract {
+	contracts := make([]ledger.ActiveContract, 0)
+	if tx == nil {
+		return contracts
 	}
-
-	tx, err := e.client.SubmitCommands([]string{bob}, []map[string]interface{}{
-		ledger.CreateCommand(tid, map[string]interface{}{
-			"buyer": bob, "operator": op, "regulator": sfc,
-			"companyId": "andes-robotics", "maxPriceCeth": "1.0",
-			"cethCid": e.bobCethCID,
-		}),
-	})
-	if err != nil {
-		return StepResult{}, fmt.Errorf("BuyCommitment: %w", err)
-	}
-	e.commitCID = tx.Created[0].ContractID
-
-	return StepResult{
-		Step: 5, Name: stepNames[5], UpdateID: tx.UpdateID,
-		CreatedContracts: tx.Created,
-		Message:          "Bob commits up to 1.0 cETH — visible to Solum + SFC only",
-	}, nil
-}
-
-func (e *Engine) step6Settle() (StepResult, error) {
-	op, alice := e.p("operator"), e.p("alice")
-	tid := e.client.TemplateID("Solum.Main", "SellOffer")
-
-	if e.offerCID == "" || e.commitCID == "" || e.aliceKycCID == "" || e.bobKycCID == "" {
-		return StepResult{}, fmt.Errorf("missing offer/commit/kyc — run prior steps")
-	}
-
-	// MatchAndSettle needs operator (controller) + seller (signatory of offer)
-	// so ExecuteBuy's operator+seller controllers are authorized.
-	tx, err := e.client.SubmitCommands([]string{op, alice}, []map[string]interface{}{
-		ledger.ExerciseCommand(tid, e.offerCID, "MatchAndSettle", map[string]interface{}{
-			"commitmentCid": e.commitCID,
-			"sellerKycCid":  e.aliceKycCID,
-			"buyerKycCid":   e.bobKycCID,
-		}),
-	})
-	if err != nil {
-		return StepResult{}, fmt.Errorf("MatchAndSettle: %w", err)
-	}
-	e.settlementCID = firstCreatedOf(tx, "SettlementRecord")
-
-	return StepResult{
-		Step: 6, Name: stepNames[6], UpdateID: tx.UpdateID,
-		CreatedContracts: tx.Created,
-		Message:          fmt.Sprintf("ATOMIC TX — settlement cid=%s", shortCID(e.settlementCID)),
-	}, nil
-}
-
-func firstCreatedOf(tx *ledger.TxResult, shortName string) string {
-	for _, c := range tx.Created {
-		if c.ShortTemplate() == shortName {
-			return c.ContractID
+	for _, contract := range tx.Created {
+		if contract.ShortTemplate() == shortName && contract.ContractID != "" {
+			contracts = append(contracts, contract)
 		}
 	}
-	if len(tx.Created) > 0 {
-		return tx.Created[0].ContractID
-	}
-	return ""
+	return contracts
 }
 
-func shortCID(cid string) string {
-	if len(cid) <= 12 {
-		return cid
+func requireCreatedOf(tx *ledger.TxResult, shortName string) (ledger.ActiveContract, error) {
+	contract, ok := createdOf(tx, shortName)
+	if !ok {
+		return ledger.ActiveContract{}, fmt.Errorf("expected created %s contract", shortName)
 	}
-	return cid[:12] + "…"
+	return contract, nil
+}
+
+func validateScopedReceipt(receipt ledger.ActiveContract) error {
+	for _, forbidden := range []string{"fundId", "fundName", "totalPriceCeth", "cethRegistry", "consentRef", "reason"} {
+		if _, exists := receipt.CreateArguments[forbidden]; exists {
+			return fmt.Errorf("regulator receipt unexpectedly contains %s", forbidden)
+		}
+	}
+	for _, required := range []string{"operator", "regulator", "jurisdiction", "role", "parties", "assetClass", "units", "tradeRef", "settledAt", "status"} {
+		if _, exists := receipt.CreateArguments[required]; !exists {
+			return fmt.Errorf("regulator receipt is missing %s", required)
+		}
+	}
+	if fmt.Sprint(receipt.CreateArguments["role"]) != "Observer" || fmt.Sprint(receipt.CreateArguments["status"]) != "Settled" {
+		return fmt.Errorf("regulator receipt has invalid role or status")
+	}
+	return nil
+}
+
+func validateSettlementRecord(record ledger.ActiveContract) error {
+	for _, required := range []string{
+		"seller", "buyer", "fundManager", "operator", "cethRegistry",
+		"fundId", "fundName", "assetClass", "units", "totalPriceCeth",
+		"tradeRef", "consentRef", "settledAt",
+	} {
+		if _, exists := record.CreateArguments[required]; !exists {
+			return fmt.Errorf("settlement record is missing %s", required)
+		}
+	}
+	return nil
 }

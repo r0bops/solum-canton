@@ -2,9 +2,11 @@ package ledger
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -12,32 +14,46 @@ import (
 	"solum-canton/backend/internal/config"
 )
 
+const maxLedgerResponseBytes = 32 << 20
+
 // Client wraps the JSON Ledger API v2 for ACS reads, party management,
 // package operations, and command submission.
 type Client struct {
 	cfg        *config.Config
 	httpClient *http.Client
 	tokenFn    func() (string, error)
-	darPath    string
 	userID     string
 }
 
 func NewClient(cfg *config.Config, tokenFn func() (string, error)) *Client {
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          20,
+		MaxIdleConnsPerHost:   10,
+		MaxConnsPerHost:       20,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+	}
 	return &Client{
-		cfg:        cfg,
-		httpClient: &http.Client{Timeout: 120 * time.Second},
-		tokenFn:    tokenFn,
-		darPath:    ".daml/dist/solum-canton-0.1.0.dar",
-		userID:     "participant_admin",
+		cfg: cfg,
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   25 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		tokenFn: tokenFn,
+		userID:  "participant_admin",
 	}
 }
 
-func (c *Client) SetDarPath(p string)  { c.darPath = p }
-func (c *Client) DarPath() string       { return c.darPath }
-func (c *Client) Mode() config.Mode     { return c.cfg.Mode }
-func (c *Client) GrpcAddress() string   { return c.cfg.GrpcAddress }
-func (c *Client) SetUserID(u string)    { c.userID = u }
-func (c *Client) PackageName() string   { return "solum-canton" }
+func (c *Client) SetUserID(u string)  { c.userID = u }
+func (c *Client) PackageName() string { return "solum-canton" }
 
 // TemplateID builds a package-name template reference for JSON API commands.
 func (c *Client) TemplateID(module, template string) string {
@@ -56,11 +72,17 @@ func (c *Client) LedgerEnd() (int64, error) {
 	if err := json.Unmarshal(respBody, &resp); err != nil {
 		return 0, fmt.Errorf("parse ledger-end: %w", err)
 	}
+	if resp.Offset < 0 {
+		return 0, fmt.Errorf("parse ledger-end: negative offset %d", resp.Offset)
+	}
 	return resp.Offset, nil
 }
 
 // QueryACS returns active contracts visible to party (wildcard ACS).
 func (c *Client) QueryACS(party string) ([]ActiveContract, error) {
+	if strings.TrimSpace(party) == "" {
+		return nil, fmt.Errorf("query ACS: party is required")
+	}
 	offset, err := c.LedgerEnd()
 	if err != nil {
 		return nil, fmt.Errorf("ledger-end: %w", err)
@@ -83,8 +105,8 @@ func (c *Client) QueryACS(party string) ([]ActiveContract, error) {
 				},
 			},
 		},
-		"verbose":         true,
-		"activeAtOffset":  offset,
+		"verbose":        true,
+		"activeAtOffset": offset,
 	}
 	respBody, err := c.doJSON("POST", "/state/active-contracts", body)
 	if err != nil {
@@ -99,27 +121,32 @@ func parseACS(respBody []byte) ([]ActiveContract, error) {
 		return nil, fmt.Errorf("parse acs array: %w (raw=%s)", err, truncate(string(respBody), 300))
 	}
 	var contracts []ActiveContract
-	for _, entry := range raw {
-		ce, _ := entry["contractEntry"].(map[string]interface{})
-		if ce == nil {
-			continue
+	for index, entry := range raw {
+		ce, ok := entry["contractEntry"].(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("parse acs entry %d: missing contractEntry", index)
 		}
-		js, _ := ce["JsActiveContract"].(map[string]interface{})
-		if js == nil {
-			continue
+		js, ok := ce["JsActiveContract"].(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("parse acs entry %d: contract is not a complete active contract", index)
 		}
-		ev, _ := js["createdEvent"].(map[string]interface{})
-		if ev == nil {
-			continue
+		ev, ok := js["createdEvent"].(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("parse acs entry %d: missing createdEvent", index)
 		}
 		ac := ActiveContract{
 			ContractID: str(ev["contractId"]),
 			TemplateID: str(ev["templateId"]),
 		}
+		if ac.ContractID == "" || ac.TemplateID == "" {
+			return nil, fmt.Errorf("parse acs entry %d: missing contractId or templateId", index)
+		}
 		if args, ok := ev["createArgument"].(map[string]interface{}); ok {
 			ac.CreateArguments = args
 		} else if args, ok := ev["createArguments"].(map[string]interface{}); ok {
 			ac.CreateArguments = args
+		} else {
+			return nil, fmt.Errorf("parse acs entry %d: missing create argument", index)
 		}
 		if sigs, ok := ev["signatories"].([]interface{}); ok {
 			for _, s := range sigs {
@@ -138,10 +165,10 @@ func parseACS(respBody []byte) ([]ActiveContract, error) {
 
 // TxResult is the outcome of a submit-and-wait-for-transaction.
 type TxResult struct {
-	UpdateID  string
-	Events    []TxEvent
-	Created   []ActiveContract
-	Archived  []string
+	UpdateID string
+	Events   []TxEvent
+	Created  []ActiveContract
+	Archived []string
 }
 
 type TxEvent struct {
@@ -153,6 +180,25 @@ type TxEvent struct {
 
 // SubmitCommands submits create/exercise commands and waits for the transaction.
 func (c *Client) SubmitCommands(actAs []string, commands []map[string]interface{}) (*TxResult, error) {
+	if len(actAs) == 0 {
+		return nil, fmt.Errorf("submit commands: at least one actAs party is required")
+	}
+	seenParties := make(map[string]struct{}, len(actAs))
+	for _, party := range actAs {
+		if strings.TrimSpace(party) == "" {
+			return nil, fmt.Errorf("submit commands: actAs party is empty")
+		}
+		if _, exists := seenParties[party]; exists {
+			return nil, fmt.Errorf("submit commands: duplicate actAs party %q", party)
+		}
+		seenParties[party] = struct{}{}
+	}
+	if len(commands) == 0 {
+		return nil, fmt.Errorf("submit commands: at least one command is required")
+	}
+	if strings.TrimSpace(c.userID) == "" {
+		return nil, fmt.Errorf("submit commands: userId is required")
+	}
 	cmdID := fmt.Sprintf("cmd-%d", time.Now().UnixNano())
 	subID := fmt.Sprintf("sub-%d", time.Now().UnixNano())
 	body := map[string]interface{}{
@@ -207,31 +253,47 @@ func parseTxResult(respBody []byte) (*TxResult, error) {
 		return nil, fmt.Errorf("no transaction in response: %s", truncate(string(respBody), 300))
 	}
 	result := &TxResult{UpdateID: str(tx["updateId"])}
-	events, _ := tx["events"].([]interface{})
-	for _, e := range events {
-		em, _ := e.(map[string]interface{})
-		if em == nil {
-			continue
+	if result.UpdateID == "" {
+		return nil, fmt.Errorf("transaction response is missing updateId")
+	}
+	events, ok := tx["events"].([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("transaction response is missing events")
+	}
+	for index, e := range events {
+		em, ok := e.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("transaction event %d is not an object", index)
 		}
 		if ce, ok := em["CreatedEvent"].(map[string]interface{}); ok {
 			ac := ActiveContract{
 				ContractID: str(ce["contractId"]),
 				TemplateID: str(ce["templateId"]),
 			}
-			if args, ok := ce["createArgument"].(map[string]interface{}); ok {
-				ac.CreateArguments = args
+			if ac.ContractID == "" || ac.TemplateID == "" {
+				return nil, fmt.Errorf("created event %d is missing contractId or templateId", index)
 			}
+			args, ok := ce["createArgument"].(map[string]interface{})
+			if !ok {
+				return nil, fmt.Errorf("created event %d is missing createArgument", index)
+			}
+			ac.CreateArguments = args
 			result.Created = append(result.Created, ac)
 			result.Events = append(result.Events, TxEvent{
 				Kind: "created", ContractID: ac.ContractID, TemplateID: ac.TemplateID, Argument: ac.CreateArguments,
 			})
-		}
-		if ae, ok := em["ArchivedEvent"].(map[string]interface{}); ok {
+		} else if ae, ok := em["ArchivedEvent"].(map[string]interface{}); ok {
 			cid := str(ae["contractId"])
+			templateID := str(ae["templateId"])
+			if cid == "" || templateID == "" {
+				return nil, fmt.Errorf("archived event %d is missing contractId or templateId", index)
+			}
 			result.Archived = append(result.Archived, cid)
 			result.Events = append(result.Events, TxEvent{
-				Kind: "archived", ContractID: cid, TemplateID: str(ae["templateId"]),
+				Kind: "archived", ContractID: cid, TemplateID: templateID,
 			})
+		} else {
+			return nil, fmt.Errorf("transaction event %d has an unknown event type", index)
 		}
 	}
 	return result, nil
@@ -247,7 +309,7 @@ type ActiveContract struct {
 	Observers       []string               `json:"observers,omitempty"`
 }
 
-// ShortTemplate returns the last segment of a template ID (e.g. VerifiedInvestor).
+// ShortTemplate returns the last segment of a template ID (e.g. SettlementRecord).
 func (a ActiveContract) ShortTemplate() string {
 	parts := strings.Split(a.TemplateID, ":")
 	if len(parts) == 0 {
@@ -277,7 +339,13 @@ func (c *Client) AllocateParty(hint string) (string, error) {
 		return "", fmt.Errorf("parse party: %w (raw=%s)", err, string(respBody))
 	}
 	if pr.PartyDetails != nil {
+		if pr.PartyDetails.Party == "" {
+			return "", fmt.Errorf("allocate party: response did not include a party id")
+		}
 		return pr.PartyDetails.Party, nil
+	}
+	if pr.Party == "" {
+		return "", fmt.Errorf("allocate party: response did not include a party id")
 	}
 	return pr.Party, nil
 }
@@ -333,10 +401,12 @@ func (c *Client) WaitForSynchronizer(timeout time.Duration) error {
 
 func (c *Client) doJSON(method, path string, body interface{}) ([]byte, error) {
 	var bodyBytes []byte
+	contentType := "application/json"
 	if body != nil {
 		switch b := body.(type) {
 		case []byte:
 			bodyBytes = b
+			contentType = "application/octet-stream"
 		case json.RawMessage:
 			bodyBytes = b
 		default:
@@ -353,8 +423,9 @@ func (c *Client) doJSON(method, path string, body interface{}) ([]byte, error) {
 		return nil, fmt.Errorf("new request: %w", err)
 	}
 	if bodyBytes != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 	}
+	req.Header.Set("Accept", "application/json")
 	if auth, err := c.authHeader(); err != nil {
 		return nil, err
 	} else if auth != "" {
@@ -365,12 +436,15 @@ func (c *Client) doJSON(method, path string, body interface{}) ([]byte, error) {
 		return nil, fmt.Errorf("http: %w", err)
 	}
 	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxLedgerResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read: %w", err)
 	}
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("api %d: %s", resp.StatusCode, string(respBody))
+	if len(respBody) > maxLedgerResponseBytes {
+		return nil, fmt.Errorf("ledger response exceeds %d bytes", maxLedgerResponseBytes)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("api %d: %s", resp.StatusCode, truncate(string(respBody), 2048))
 	}
 	return respBody, nil
 }
