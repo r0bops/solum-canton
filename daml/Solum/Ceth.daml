@@ -1,57 +1,130 @@
--- | Simplified cETH holding used as the payment leg of DvP settlement.
+-- | Local cETH model for Solum's atomic settlement tests.
 --
--- PRODUCTION NOTE: on Canton mainnet this module is replaced by the real
--- cETH asset operated by onRails, which is CIP-56 compliant (Canton Token
--- Standard). The `TransferCeth` choice below maps 1:1 onto the token
--- standard's transfer/allocation interfaces, so swapping this mock for the
--- real instrument changes the settlement code path, not the model.
--- This mock exists so the full DvP flow runs end-to-end on a local sandbox
--- and in `daml test` without external dependencies.
+-- On Canton DevNet and mainnet this module is intended to be replaced by the onRails cETH
+-- implementation of CIP-56 (Canton Token Standard).  The two state changes
+-- Solum relies on are represented explicitly here: reserve an exact amount,
+-- commit it to an accepted private offer, then release or pay it atomically.
 module Solum.Ceth where
 
--- | A cETH position. `registry` models the instrument administrator
--- (onRails). Registry and owner are signatories; operator is an observer
--- so settlement can see the cETH holding during DvP.
+-- | A spendable cETH position.  Only the instrument registry and owner are
+-- stakeholders; Solum, a fund manager, and regulators cannot inspect an
+-- investor's unreserved balance.
 template CethHolding
   with
-    registry : Party   -- instrument admin (onRails in production)
+    registry : Party
     owner    : Party
     amount   : Decimal
-    operator : Party   -- Solum operator (observer, for settlement visibility)
   where
     signatory registry, owner
-    observer operator
     ensure amount > 0.0
 
-    -- | Pay `transferAmount` to `newOwner`, keeping any remainder.
-    -- Requires authority of both current and new owner; in the DvP
-    -- transaction tree both are in scope (see Solum.Main).
-    choice TransferCeth : ContractId CethHolding
+    -- | Consume spendable cETH and bind exactly `reserveAmount` to one Solum
+    -- transfer.  The optional remainder is the owner's immediately spendable
+    -- balance.  Because this choice consumes the input holding, the same cETH
+    -- cannot back two transfer requests.
+    choice ReserveCeth
+      : (Optional (ContractId CethHolding), ContractId CethReservation)
       with
-        newOwner       : Party
-        transferAmount : Decimal
-      controller owner, newOwner
+        tradeRef       : Text
+        seller         : Party
+        fundManager    : Party
+        operator       : Party
+        reserveAmount  : Decimal
+      controller owner
       do
-        assertMsg "transfer amount must be positive and within balance"
-          (transferAmount > 0.0 && transferAmount <= amount)
-        if transferAmount < amount then do
-          _ <- create this with amount = amount - transferAmount
-          pure ()
-        else pure ()
-        create this with owner = newOwner, amount = transferAmount
+        assertMsg "cETH reservation must be positive"
+          (reserveAmount > 0.0)
+        assertMsg "insufficient spendable cETH"
+          (reserveAmount <= amount)
 
--- | Registry offers a freshly minted position; owner accepts.
--- (Propose/accept so the owner's signature is genuine, not forged.)
+        remainderCid <-
+          if reserveAmount < amount then do
+            cid <- create this with amount = amount - reserveAmount
+            pure (Some cid)
+          else pure None
+
+        reservationCid <- create CethReservation with
+          registry
+          buyer = owner
+          seller
+          fundManager
+          operator
+          tradeRef
+          amount = reserveAmount
+
+        pure (remainderCid, reservationCid)
+
+-- | cETH locked to a single directed offer.  Only the counterparties, GP,
+-- Solum operator, and cETH registry can see the reservation; regulators do
+-- not receive its price-bearing payload.
+template CethReservation
+  with
+    registry       : Party
+    buyer          : Party
+    seller         : Party
+    fundManager    : Party
+    operator       : Party
+    tradeRef       : Text
+    amount         : Decimal
+  where
+    signatory registry, buyer
+    observer seller, fundManager, operator
+    ensure amount > 0.0 && tradeRef /= "" && buyer /= seller
+
+    -- | Return an unused reservation to the buyer.  AcceptOffer consumes the
+    -- reservation into CommittedCeth, so this choice is no longer available
+    -- after the buyer has accepted an offer.
+    choice ReleaseReservation : ContractId CethHolding
+      controller buyer
+      do create CethHolding with registry, owner = buyer, amount
+
+    -- | Bind the reservation to an accepted offer.  The DirectedOffer carries
+    -- seller and fund-manager authority; the buyer controls AcceptOffer.
+    choice CommitReservation : ContractId CommittedCeth
+      controller buyer, seller, fundManager
+      do create CommittedCeth with ..
+
+-- | cETH committed to an accepted TransferRequest.  Unlike an uncommitted
+-- reservation, the buyer cannot release this contract unilaterally.
+template CommittedCeth
+  with
+    registry       : Party
+    buyer          : Party
+    seller         : Party
+    fundManager    : Party
+    operator       : Party
+    tradeRef       : Text
+    amount         : Decimal
+  where
+    signatory registry, buyer
+    observer seller, fundManager, operator
+    ensure amount > 0.0 && tradeRef /= "" && buyer /= seller
+
+    -- | Release is reachable from GP rejection or a signed cancellation
+    -- workflow, where seller, buyer, and fund-manager authority are present.
+    choice ReleaseCommitted : ContractId CethHolding
+      controller buyer, seller, fundManager
+      do create CethHolding with registry, owner = buyer, amount
+
+    -- | Payment leg of atomic DvP.  It is only reachable from a Solum
+    -- settlement transaction carrying buyer, seller, and operator authority.
+    choice PaySeller : ContractId CethHolding
+      controller buyer, seller, operator
+      do create CethHolding with registry, owner = seller, amount
+
+-- | Propose/accept minting keeps the local stand-in honest: the registry cannot create
+-- a holding that purports to be jointly signed by an investor without the
+-- investor accepting it.
 template CethMintProposal
   with
     registry : Party
     owner    : Party
     amount   : Decimal
-    operator : Party   -- Solum operator for settlement visibility
   where
     signatory registry
     observer owner
+    ensure amount > 0.0
 
     choice AcceptCeth : ContractId CethHolding
       controller owner
-      do create CethHolding with registry, owner, amount, operator
+      do create CethHolding with registry, owner, amount

@@ -1,0 +1,12 @@
+sdk-version: 3.5.0-snapshot.20260403.0
+name: solum-canton-tests
+source: daml
+version: 0.1.0
+dependencies:
+  - daml-prim
+  - daml-stdlib
+  - daml-script
+data-dependencies:
+  - ../.daml/dist/solum-canton-0.1.0.dar
+build-options:
+  - --target=2.1

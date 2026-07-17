@@ -1,253 +1,606 @@
--- | Solum on Canton — private secondary market for private-company equity.
+-- | Solum — privacy-preserving settlement infrastructure for LP secondaries.
 --
--- Privacy model (the entire point of this port):
---   * A ShareHolding is visible ONLY to: issuer, owner, and the owner's
---     jurisdiction regulator (observer). Other investors in the same company
---     cannot see that the contract exists — not the amount, not the owner,
---     not the transaction that created it. No encryption, no ZK circuits,
---     no trusted setup: visibility is a property of the ledger itself.
---   * A SellOffer is visible to seller, operator (for matching) and the
---     seller's regulator. Sellers never see each other's offers.
---   * A SettlementRecord is visible to both counterparties and BOTH
---     jurisdictions' regulators — each regulator sees exactly the trades
---     that touch their jurisdiction, and nothing else. Nobody, including
---     regulators, ever sees the full cap table.
+-- The workflow deliberately has no public listing or shared order book:
 --
--- Roles:
---   operator  — Solum: onboards investors (KYC) and matches orders
---   issuer    — the private company whose shares trade
---   regulator — CNBV / SFC / CVM etc., one per jurisdiction
---   investor  — seller or buyer
+--   FundInterest
+--       └─ CreateDirectedOffer       (units become unavailable immediately)
+--            └─ DirectedOffer       (one named buyer only)
+--                 └─ AcceptOffer    (commits a separate cETH reservation)
+--                      └─ TransferRequest
+--                           ├─ RejectTransfer  → release both assets
+--                           └─ ApproveTransfer
+--                                └─ ApprovedTransfer
+--                                     └─ SettleAtomically
+--                                          ├─ cETH → seller
+--                                          ├─ fund units → buyer
+--                                          ├─ full SettlementRecord
+--                                          └─ scoped regulator receipts
+--
+-- Every arrow is a consuming choice.  The fund units and cETH each exist in
+-- exactly one active contract at a time, preventing oversell and double use.
+-- Cancellation and rejection recreate the seller's FundInterest in the same
+-- transaction that releases the buyer's committed cETH.
+--
+-- Regulators never observe price-bearing offers, cETH locks, transfer
+-- requests, approvals, rejections, or full settlement records.  Settlement
+-- emits a separate receipt for each affected jurisdiction.  Those receipt
+-- contracts omit fund identity, price, payment amount, and consent details,
+-- so the regulator view is enforced by Canton disclosure rather than UI
+-- redaction.
 module Solum.Main where
 
 import DA.List (dedup)
 import Solum.Ceth
 
--- ---------------------------------------------------------------------------
--- Compliance gate
--- ---------------------------------------------------------------------------
+reservationMatches
+  : CethReservation -> Text -> Party -> Party -> Party -> Party -> Party
+  -> Decimal -> Bool
+reservationMatches lock expectedTradeRef expectedBuyer expectedSeller
+    expectedFundManager expectedOperator expectedRegistry expectedAmount =
+  lock.tradeRef == expectedTradeRef
+    && lock.buyer == expectedBuyer
+    && lock.seller == expectedSeller
+    && lock.fundManager == expectedFundManager
+    && lock.operator == expectedOperator
+    && lock.registry == expectedRegistry
+    && lock.amount == expectedAmount
 
--- | KYC credential issued by the operator. Trading choices require one for
--- each counterparty. The regulator observes credentials for its jurisdiction.
-template VerifiedInvestor
+committedCethMatches
+  : CommittedCeth -> Text -> Party -> Party -> Party -> Party -> Party
+  -> Decimal -> Bool
+committedCethMatches lock expectedTradeRef expectedBuyer expectedSeller
+    expectedFundManager expectedOperator expectedRegistry expectedAmount =
+  lock.tradeRef == expectedTradeRef
+    && lock.buyer == expectedBuyer
+    && lock.seller == expectedSeller
+    && lock.fundManager == expectedFundManager
+    && lock.operator == expectedOperator
+    && lock.registry == expectedRegistry
+    && lock.amount == expectedAmount
+
+-- | Reusable eligibility route issued by the trusted Solum operator and
+-- accepted by the investor.  It binds an investor to one regulator and
+-- jurisdiction until `validUntil`; sellers cannot invent buyer scope.
+template InvestorCredential
   with
-    operator     : Party
-    investor     : Party
-    regulator    : Party  -- regulator of the investor's jurisdiction
-    jurisdiction : Text   -- e.g. "MX", "CO", "BR"
-    kycRef       : Text   -- opaque reference into off-ledger KYC store
+    operator      : Party
+    investor      : Party
+    regulator     : Party
+    jurisdiction  : Text
+    credentialRef : Text
+    validUntil    : Time
   where
     signatory operator, investor
-    observer regulator
-
--- | Propose/accept wrapper so the investor genuinely co-signs onboarding.
-template InvestorOnboarding
-  with
-    operator     : Party
-    investor     : Party
-    regulator    : Party
-    jurisdiction : Text
-    kycRef       : Text
-  where
-    signatory operator
-    observer investor
-
-    choice AcceptOnboarding : ContractId VerifiedInvestor
-      controller investor
-      do create VerifiedInvestor with ..
+    ensure jurisdiction /= "" && credentialRef /= ""
+      && operator /= investor
 
 -- ---------------------------------------------------------------------------
--- Primary issuance (create)
+-- Fund position and directed offer
 -- ---------------------------------------------------------------------------
 
--- | Equity position in a private company. This replaces the encrypted
--- eERC20 balance from the Avalanche implementation.
-template ShareHolding
+-- | A fund manager proposes an initial position to an LP.  The LP must accept
+-- before the jointly signed FundInterest exists.
+template FundInterestProposal
   with
-    issuer     : Party
-    owner      : Party
-    regulator  : Party   -- owner's jurisdiction regulator (observer)
-    companyId  : Text
-    shareClass : Text
-    amount     : Decimal
+    fundManager       : Party
+    owner             : Party
+    ownerRegulator    : Party
+    ownerJurisdiction : Text
+    operator          : Party
+    cethRegistry      : Party
+    fundId            : Text
+    fundName          : Text
+    assetClass        : Text
+    units             : Decimal
   where
-    signatory issuer, owner
-    observer regulator
-    ensure amount > 0.0
+    signatory fundManager
+    observer owner
+    ensure units > 0.0 && fundId /= "" && fundName /= ""
+      && assetClass /= "" && ownerJurisdiction /= ""
+      && owner /= fundManager
 
-    -- | Move ownership. Requires both old and new owner authority — in a
-    -- settlement this is exercised inside the DvP tree where both are in
-    -- scope. The new holding is observed by the BUYER's regulator: the
-    -- position follows the owner's jurisdiction.
-    choice TransferTo : ContractId ShareHolding
-      with
-        newOwner     : Party
-        newRegulator : Party
-      controller owner, newOwner
-      do create this with owner = newOwner, regulator = newRegulator
+    choice AcceptFundInterest : ContractId FundInterest
+      controller owner
+      do create FundInterest with ..
 
-    -- | Carve out part of a position (e.g. to sell only a slice).
-    choice SplitHolding : (ContractId ShareHolding, ContractId ShareHolding)
+-- | An LP's available fund units.  The GP co-signs the register state.  No
+-- other LP, Solum operator, or regulator receives the position contract.
+template FundInterest
+  with
+    fundManager       : Party
+    owner             : Party
+    ownerRegulator    : Party
+    ownerJurisdiction : Text
+    operator          : Party
+    cethRegistry      : Party
+    fundId            : Text
+    fundName          : Text
+    assetClass        : Text
+    units             : Decimal
+  where
+    signatory fundManager, owner
+    ensure units > 0.0 && fundId /= "" && fundName /= ""
+      && assetClass /= "" && ownerJurisdiction /= ""
+      && owner /= fundManager
+
+    -- | Lock an exact slice and expose it only to one chosen buyer.  The
+    -- consumed FundInterest is replaced by at most one available remainder
+    -- and one DirectedOffer holding the reserved units.
+    choice CreateDirectedOffer
+      : (Optional (ContractId FundInterest), ContractId DirectedOffer)
       with
-        splitAmount : Decimal
+        tradeRef         : Text
+        chosenBuyer      : Party
+        buyerRegulator   : Party
+        buyerJurisdiction: Text
+        offeredUnits     : Decimal
+        totalPriceCeth   : Decimal
       controller owner
       do
-        assertMsg "split must be positive and strictly less than total"
-          (splitAmount > 0.0 && splitAmount < amount)
-        rest <- create this with amount = amount - splitAmount
-        part <- create this with amount = splitAmount
-        pure (part, rest)
+        assertMsg "seller cannot direct an offer to itself"
+          (chosenBuyer /= owner)
+        assertMsg "offered units must be positive"
+          (offeredUnits > 0.0)
+        assertMsg "offered units exceed available fund interest"
+          (offeredUnits <= units)
+        assertMsg "offer price must be positive"
+          (totalPriceCeth > 0.0)
+        assertMsg "trade reference must not be empty"
+          (tradeRef /= "")
+        assertMsg "buyer jurisdiction must not be empty"
+          (buyerJurisdiction /= "")
+        assertMsg "one regulator cannot represent two jurisdictions"
+          (ownerRegulator /= buyerRegulator
+            || ownerJurisdiction == buyerJurisdiction)
 
--- | Issuer offers shares; investor accepts. Primary issuance step of the
--- Track 1 workflow (create → update → transfer → audit).
-template IssuanceProposal
+        remainderCid <-
+          if offeredUnits < units then do
+            cid <- create this with units = units - offeredUnits
+            pure (Some cid)
+          else pure None
+
+        offerCid <- create DirectedOffer with
+          seller = owner
+          sellerRegulator = ownerRegulator
+          sellerJurisdiction = ownerJurisdiction
+          chosenBuyer
+          buyerRegulator
+          buyerJurisdiction
+          fundManager
+          operator
+          cethRegistry
+          fundId
+          fundName
+          assetClass
+          units = offeredUnits
+          totalPriceCeth
+          tradeRef
+
+        pure (remainderCid, offerCid)
+
+-- | A private bilateral offer.  Only the seller, one chosen buyer, its GP,
+-- and Solum receive it.  The GP's registry-state signature is distinct from
+-- the later explicit ApproveTransfer decision.
+template DirectedOffer
   with
-    issuer     : Party
-    investor   : Party
-    regulator  : Party
-    companyId  : Text
-    shareClass : Text
-    amount     : Decimal
+    seller              : Party
+    sellerRegulator     : Party
+    sellerJurisdiction  : Text
+    chosenBuyer         : Party
+    buyerRegulator      : Party
+    buyerJurisdiction   : Text
+    fundManager         : Party
+    operator            : Party
+    cethRegistry        : Party
+    fundId              : Text
+    fundName            : Text
+    assetClass          : Text
+    units               : Decimal
+    totalPriceCeth      : Decimal
+    tradeRef            : Text
   where
-    signatory issuer
-    observer investor
+    signatory seller, fundManager
+    observer chosenBuyer, operator
+    ensure units > 0.0 && totalPriceCeth > 0.0 && tradeRef /= ""
+      && fundId /= "" && fundName /= "" && assetClass /= ""
+      && sellerJurisdiction /= "" && buyerJurisdiction /= ""
+      && seller /= chosenBuyer
 
-    choice AcceptIssuance : ContractId ShareHolding
-      controller investor
-      do create ShareHolding with
-           issuer, owner = investor, regulator, companyId, shareClass, amount
-
--- ---------------------------------------------------------------------------
--- Secondary market (update / transfer)
--- ---------------------------------------------------------------------------
-
--- | Seller lists a position. Visible to the operator (who matches) and the
--- seller's regulator. NOT visible to other market participants — there is
--- deliberately no public order book: price discovery happens through the
--- operator, position data never leaks.
-template SellOffer
-  with
-    seller     : Party
-    operator   : Party
-    regulator  : Party                    -- seller's regulator
-    holdingCid : ContractId ShareHolding
-    companyId  : Text
-    shareClass : Text
-    amount     : Decimal
-    priceCeth  : Decimal                  -- total ask, denominated in cETH
-  where
-    signatory seller
-    observer operator, regulator
-
-    choice CancelOffer : ()
+    -- | Cancel when no cETH reservation needs coordinated release.  A buyer
+    -- may independently release any still-uncommitted reservation.
+    choice CancelOffer : ContractId FundInterest
       controller seller
-      do pure ()
+      do create FundInterest with
+           fundManager
+           owner = seller
+           ownerRegulator = sellerRegulator
+           ownerJurisdiction = sellerJurisdiction
+           operator
+           cethRegistry
+           fundId
+           fundName
+           assetClass
+           units
 
-    -- | Operator matches this offer against a BuyCommitment and settles
-    -- atomically. Authority composition across the transaction tree:
-    --   root (this choice):  operator (controller) + seller (signatory)
-    --   └─ ExecuteBuy:       operator + seller (controllers) + buyer (signatory)
-    --      ├─ TransferCeth:  needs buyer + seller  ✓
-    --      ├─ TransferTo:    needs seller + buyer  ✓
-    --      └─ SettlementRecord: needs operator ✓
-    -- All three legs are one atomic transaction — DvP with no escrow,
-    -- no bridge, no settlement risk.
-    choice MatchAndSettle : ContractId SettlementRecord
+    -- | Jointly cancel after the buyer has reserved but before acceptance.
+    -- Exact matching prevents an unrelated reservation from being released.
+    choice CancelOfferWithReservation
+      : (ContractId FundInterest, ContractId CethHolding)
       with
-        commitmentCid : ContractId BuyCommitment
-        sellerKycCid  : ContractId VerifiedInvestor
-        buyerKycCid   : ContractId VerifiedInvestor
+        reservationCid : ContractId CethReservation
+      controller seller, chosenBuyer
+      do
+        reservation <- fetch reservationCid
+        assertMsg "cETH reservation does not match directed offer"
+          (reservationMatches reservation tradeRef chosenBuyer seller fundManager
+            operator cethRegistry totalPriceCeth)
+        releasedCethCid <- exercise reservationCid ReleaseReservation
+        releasedInterestCid <- create FundInterest with
+          fundManager
+          owner = seller
+          ownerRegulator = sellerRegulator
+          ownerJurisdiction = sellerJurisdiction
+          operator
+          cethRegistry
+          fundId
+          fundName
+          assetClass
+          units
+        pure (releasedInterestCid, releasedCethCid)
+
+    -- | Buyer acceptance validates and consumes an exact cETH reservation,
+    -- replacing it with a non-unilaterally-releasable CommittedCeth contract.
+    choice AcceptOffer : ContractId TransferRequest
+      with
+        reservationCid : ContractId CethReservation
+        buyerCredentialCid : ContractId InvestorCredential
+      controller chosenBuyer
+      do
+        credential <- fetch buyerCredentialCid
+        assertMsg "credential belongs to another investor"
+          (credential.investor == chosenBuyer)
+        assertMsg "credential was issued by another operator"
+          (credential.operator == operator)
+        assertMsg "credential regulator mismatch"
+          (credential.regulator == buyerRegulator)
+        assertMsg "credential jurisdiction mismatch"
+          (credential.jurisdiction == buyerJurisdiction)
+        now <- getTime
+        assertMsg "buyer credential has expired"
+          (now <= credential.validUntil)
+
+        reservation <- fetch reservationCid
+        assertMsg "cETH reservation does not match directed offer"
+          (reservationMatches reservation tradeRef chosenBuyer seller fundManager
+            operator cethRegistry totalPriceCeth)
+        committedCethCid <- exercise reservationCid CommitReservation
+
+        requestedAt <- getTime
+        create TransferRequest with
+          seller
+          sellerRegulator
+          sellerJurisdiction
+          buyer = chosenBuyer
+          buyerRegulator
+          buyerJurisdiction
+          fundManager
+          operator
+          cethRegistry
+          fundId
+          fundName
+          assetClass
+          units
+          totalPriceCeth
+          tradeRef
+          committedCethCid
+          requestedAt
+
+-- ---------------------------------------------------------------------------
+-- GP consent and terminal paths
+-- ---------------------------------------------------------------------------
+
+-- | GP consent is an explicit ledger choice; observing or co-signing register
+-- state is never treated as approval.
+template TransferRequest
+  with
+    seller              : Party
+    sellerRegulator     : Party
+    sellerJurisdiction  : Text
+    buyer               : Party
+    buyerRegulator      : Party
+    buyerJurisdiction   : Text
+    fundManager         : Party
+    operator            : Party
+    cethRegistry        : Party
+    fundId              : Text
+    fundName            : Text
+    assetClass          : Text
+    units               : Decimal
+    totalPriceCeth      : Decimal
+    tradeRef            : Text
+    committedCethCid    : ContractId CommittedCeth
+    requestedAt         : Time
+  where
+    signatory seller, buyer, fundManager
+    observer operator
+    ensure units > 0.0 && totalPriceCeth > 0.0 && tradeRef /= ""
+      && fundId /= "" && fundName /= "" && assetClass /= ""
+      && sellerJurisdiction /= "" && buyerJurisdiction /= ""
+      && seller /= buyer
+
+    choice ApproveTransfer : ContractId ApprovedTransfer
+      with
+        consentRef : Text
+      controller fundManager
+      do
+        assertMsg "GP consent reference must not be empty" (consentRef /= "")
+        approvedAt <- getTime
+        create ApprovedTransfer with ..
+
+    -- | GP rejection atomically releases both assets and leaves a full
+    -- decision record for the counterparties, GP, and Solum.  Regulators do
+    -- not receive its price-bearing payload.
+    choice RejectTransfer
+      : (ContractId FundInterest, ContractId CethHolding,
+         ContractId TransferRejection)
+      with
+        reason : Text
+      controller fundManager
+      do
+        assertMsg "GP rejection reason must not be empty" (reason /= "")
+        committedCeth <- fetch committedCethCid
+        assertMsg "committed cETH does not match transfer request"
+          (committedCethMatches committedCeth tradeRef buyer seller fundManager
+            operator cethRegistry totalPriceCeth)
+        releasedCethCid <- exercise committedCethCid ReleaseCommitted
+        releasedInterestCid <- create FundInterest with
+          fundManager
+          owner = seller
+          ownerRegulator = sellerRegulator
+          ownerJurisdiction = sellerJurisdiction
+          operator
+          cethRegistry
+          fundId
+          fundName
+          assetClass
+          units
+        rejectedAt <- getTime
+        rejectionCid <- create TransferRejection with
+          seller
+          buyer
+          fundManager
+          operator
+          cethRegistry
+          fundId
+          fundName
+          assetClass
+          units
+          totalPriceCeth
+          tradeRef
+          reason
+          rejectedAt
+        pure (releasedInterestCid, releasedCethCid, rejectionCid)
+
+    -- | Seller withdrawal before approval releases both committed assets in
+    -- one transaction.
+    choice CancelTransferRequest
+      : (ContractId FundInterest, ContractId CethHolding)
+      controller seller
+      do
+        committedCeth <- fetch committedCethCid
+        assertMsg "committed cETH does not match transfer request"
+          (committedCethMatches committedCeth tradeRef buyer seller fundManager
+            operator cethRegistry totalPriceCeth)
+        releasedCethCid <- exercise committedCethCid ReleaseCommitted
+        releasedInterestCid <- create FundInterest with
+          fundManager
+          owner = seller
+          ownerRegulator = sellerRegulator
+          ownerJurisdiction = sellerJurisdiction
+          operator
+          cethRegistry
+          fundId
+          fundName
+          assetClass
+          units
+        pure (releasedInterestCid, releasedCethCid)
+
+-- | A GP-approved bilateral transfer.  Approval still leaves both assets
+-- locked; no payment or delivery occurs until SettleAtomically.
+template ApprovedTransfer
+  with
+    seller              : Party
+    sellerRegulator     : Party
+    sellerJurisdiction  : Text
+    buyer               : Party
+    buyerRegulator      : Party
+    buyerJurisdiction   : Text
+    fundManager         : Party
+    operator            : Party
+    cethRegistry        : Party
+    fundId              : Text
+    fundName            : Text
+    assetClass          : Text
+    units               : Decimal
+    totalPriceCeth      : Decimal
+    tradeRef            : Text
+    committedCethCid    : ContractId CommittedCeth
+    requestedAt         : Time
+    consentRef          : Text
+    approvedAt          : Time
+  where
+    signatory seller, buyer, fundManager
+    observer operator
+    ensure units > 0.0 && totalPriceCeth > 0.0
+      && tradeRef /= "" && consentRef /= ""
+      && fundId /= "" && fundName /= "" && assetClass /= ""
+      && sellerJurisdiction /= "" && buyerJurisdiction /= ""
+      && seller /= buyer && approvedAt >= requestedAt
+
+    -- | Delivery, payment, full receipt, and scoped regulator receipts are
+    -- consequences of one consuming choice.  Any failure rolls everything
+    -- back, so there is no partial settlement.
+    choice SettleAtomically
+      : (ContractId SettlementRecord,
+         [ContractId RegulatorSettlementReceipt])
       controller operator
       do
-        -- compliance gate: both sides must hold a live KYC credential
-        sellerKyc <- fetch sellerKycCid
-        assertMsg "seller KYC credential invalid"
-          (sellerKyc.investor == seller && sellerKyc.operator == operator)
+        committedCeth <- fetch committedCethCid
+        assertMsg "committed cETH does not match approved transfer"
+          (committedCethMatches committedCeth tradeRef buyer seller fundManager
+            operator cethRegistry totalPriceCeth)
 
-        commitment <- fetch commitmentCid
-        buyerKyc <- fetch buyerKycCid
-        assertMsg "buyer KYC credential invalid"
-          (buyerKyc.investor == commitment.buyer && buyerKyc.operator == operator)
+        _ <- exercise committedCethCid PaySeller
+        _ <- create FundInterest with
+          fundManager
+          owner = buyer
+          ownerRegulator = buyerRegulator
+          ownerJurisdiction = buyerJurisdiction
+          operator
+          cethRegistry
+          fundId
+          fundName
+          assetClass
+          units
 
-        -- order matching invariants
-        assertMsg "operator mismatch" (commitment.operator == operator)
-        assertMsg "company mismatch"  (commitment.companyId == companyId)
-        assertMsg "buyer max price below ask" (commitment.maxPriceCeth >= priceCeth)
-
-        exercise commitmentCid ExecuteBuy with
+        settledAt <- getTime
+        settlementCid <- create SettlementRecord with
           seller
-          sellerRegulator = regulator
-          holdingCid
-          shareAmount = amount
-          priceCeth
+          buyer
+          fundManager
+          operator
+          cethRegistry
+          fundId
+          fundName
+          assetClass
+          units
+          totalPriceCeth
+          tradeRef
+          consentRef
+          settledAt
 
--- | Buyer commits funds up to a max price for a given company. Visible to
--- the operator (matching) and the buyer's regulator. The committed cETH
--- position is referenced, not escrowed — atomicity makes escrow unnecessary.
-template BuyCommitment
-  with
-    buyer        : Party
-    operator     : Party
-    regulator    : Party                 -- buyer's regulator
-    companyId    : Text
-    maxPriceCeth : Decimal
-    cethCid      : ContractId CethHolding
-  where
-    signatory buyer
-    observer operator, regulator
+        sellerReceiptCid <- create RegulatorSettlementReceipt with
+          operator
+          regulator = sellerRegulator
+          jurisdiction = sellerJurisdiction
+          role = "Observer"
+          parties = [seller, buyer]
+          assetClass
+          units
+          tradeRef
+          settledAt
+          status = "Settled"
 
-    choice CancelCommitment : ()
-      controller buyer
-      do pure ()
+        receiptCids <-
+          if buyerRegulator == sellerRegulator then
+            pure [sellerReceiptCid]
+          else do
+            buyerReceiptCid <- create RegulatorSettlementReceipt with
+              operator
+              regulator = buyerRegulator
+              jurisdiction = buyerJurisdiction
+              role = "Observer"
+              parties = [seller, buyer]
+              assetClass
+              units
+              tradeRef
+              settledAt
+              status = "Settled"
+            pure [sellerReceiptCid, buyerReceiptCid]
 
-    -- | Settlement body, exercised by the operator from within
-    -- SellOffer.MatchAndSettle. Never call directly outside that tree.
-    choice ExecuteBuy : ContractId SettlementRecord
-      with
-        seller          : Party
-        sellerRegulator : Party
-        holdingCid      : ContractId ShareHolding
-        shareAmount     : Decimal
-        priceCeth       : Decimal
-      controller operator, seller
+        pure (settlementCid, receiptCids)
+
+    -- | Joint cancellation after approval also releases both assets.
+    choice CancelApprovedTransfer
+      : (ContractId FundInterest, ContractId CethHolding)
+      controller seller, buyer
       do
-        -- payment leg: buyer's cETH → seller (cETH drives the state change)
-        ceth <- fetch cethCid
-        assertMsg "insufficient cETH balance" (ceth.amount >= priceCeth)
-        assertMsg "cETH position not owned by buyer" (ceth.owner == buyer)
-        _ <- exercise cethCid TransferCeth with
-               newOwner = seller, transferAmount = priceCeth
+        committedCeth <- fetch committedCethCid
+        assertMsg "committed cETH does not match approved transfer"
+          (committedCethMatches committedCeth tradeRef buyer seller fundManager
+            operator cethRegistry totalPriceCeth)
+        releasedCethCid <- exercise committedCethCid ReleaseCommitted
+        releasedInterestCid <- create FundInterest with
+          fundManager
+          owner = seller
+          ownerRegulator = sellerRegulator
+          ownerJurisdiction = sellerJurisdiction
+          operator
+          cethRegistry
+          fundId
+          fundName
+          assetClass
+          units
+        pure (releasedInterestCid, releasedCethCid)
 
-        -- delivery leg: shares → buyer, visibility moves to buyer's regulator
-        _ <- exercise holdingCid TransferTo with
-               newOwner = buyer, newRegulator = regulator
+-- | Full GP rejection payload.  Regulators are intentionally not observers;
+-- the rejection contains fund identity, price, and a potentially sensitive
+-- reason.
+template TransferRejection
+  with
+    seller          : Party
+    buyer           : Party
+    fundManager     : Party
+    operator        : Party
+    cethRegistry    : Party
+    fundId          : Text
+    fundName        : Text
+    assetClass      : Text
+    units           : Decimal
+    totalPriceCeth  : Decimal
+    tradeRef        : Text
+    reason          : Text
+    rejectedAt      : Time
+  where
+    signatory fundManager
+    observer seller, buyer, operator
+    ensure units > 0.0 && totalPriceCeth > 0.0
+      && fundId /= "" && fundName /= "" && assetClass /= ""
+      && tradeRef /= "" && reason /= "" && seller /= buyer
 
-        -- audit leg: record visible to both counterparties and BOTH
-        -- jurisdictions' regulators — and to no one else
-        now <- getTime
-        create SettlementRecord with
-          operator, seller, buyer
-          regulators = dedup [sellerRegulator, regulator]
-          companyId, shareAmount, priceCeth
-          settledAt = now
-
--- ---------------------------------------------------------------------------
--- Audit (report)
--- ---------------------------------------------------------------------------
-
--- | Immutable trade record. Each regulator sees exactly the settlements
--- touching their jurisdiction — a live, governed disclosure channel that
--- replaces the "auditor decryption key" of the eERC20 design.
+-- | Full DvP receipt for the counterparties, GP, and Solum.  Regulators never
+-- receive this contract because it includes fund identity and consideration.
 template SettlementRecord
   with
-    operator    : Party
-    seller      : Party
-    buyer       : Party
-    regulators  : [Party]
-    companyId   : Text
-    shareAmount : Decimal
-    priceCeth   : Decimal
-    settledAt   : Time
+    seller          : Party
+    buyer           : Party
+    fundManager     : Party
+    operator        : Party
+    cethRegistry    : Party
+    fundId          : Text
+    fundName        : Text
+    assetClass      : Text
+    units           : Decimal
+    totalPriceCeth  : Decimal
+    tradeRef        : Text
+    consentRef      : Text
+    settledAt       : Time
   where
     signatory operator
-    observer seller, buyer, regulators
+    observer seller, buyer, fundManager
+    ensure units > 0.0 && totalPriceCeth > 0.0
+      && fundId /= "" && fundName /= "" && assetClass /= ""
+      && tradeRef /= "" && consentRef /= "" && seller /= buyer
+
+-- | Ledger-enforced regulator audit projection.  Each contract has exactly
+-- one regulator observer and deliberately contains no fund name/id, price,
+-- payment amount, cETH registry, consent reference, or rejection reason.
+template RegulatorSettlementReceipt
+  with
+    operator      : Party
+    regulator     : Party
+    jurisdiction  : Text
+    role          : Text
+    parties       : [Party]
+    assetClass    : Text
+    units         : Decimal
+    tradeRef      : Text
+    settledAt     : Time
+    status        : Text
+  where
+    signatory operator
+    observer regulator
+    ensure jurisdiction /= "" && role == "Observer"
+      && length parties == 2 && length (dedup parties) == 2
+      && assetClass /= "" && units > 0.0
+      && tradeRef /= "" && status == "Settled"

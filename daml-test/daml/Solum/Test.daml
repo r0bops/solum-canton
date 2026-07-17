@@ -1,0 +1,770 @@
+-- | Executable specifications for Solum's LP-secondary lifecycle.
+--
+-- Build the production package and run these scenarios from the repository
+-- root with:
+--
+--   daml build --all
+--   daml test --package-root daml-test
+--
+-- These are ledger-level assertions, not UI fixtures.  They prove asset
+-- conservation, authorization, atomicity, GP consent/rejection, cancellation
+-- release, and Canton's per-party visibility semantics.
+module Solum.Test where
+
+import DA.Assert ((===))
+import DA.Time (addRelTime, days)
+import Daml.Script
+import Solum.Ceth
+import Solum.Main
+
+-- ---------------------------------------------------------------------------
+-- Small test helpers
+-- ---------------------------------------------------------------------------
+
+totalFundUnits : [(ContractId FundInterest, FundInterest)] -> Decimal
+totalFundUnits = foldl (\total (_, interest) -> total + interest.units) 0.0
+
+totalCeth : [(ContractId CethHolding, CethHolding)] -> Decimal
+totalCeth = foldl (\total (_, holding) -> total + holding.amount) 0.0
+
+issueFundInterest
+  : Party -> Party -> Party -> Text -> Party -> Party
+  -> Text -> Text -> Text -> Decimal
+  -> Script (ContractId FundInterest)
+issueFundInterest gp lp regulator jurisdiction solum registry
+    fundId fundName assetClass units = do
+  proposalCid <- submit gp do
+    createCmd FundInterestProposal with
+      fundManager = gp
+      owner = lp
+      ownerRegulator = regulator
+      ownerJurisdiction = jurisdiction
+      operator = solum
+      cethRegistry = registry
+      fundId
+      fundName
+      assetClass
+      units
+  submit lp do exerciseCmd proposalCid AcceptFundInterest
+
+mintCeth : Party -> Party -> Decimal -> Script (ContractId CethHolding)
+mintCeth registry owner amount = do
+  proposalCid <- submit registry do
+    createCmd CethMintProposal with registry, owner, amount
+  submit owner do exerciseCmd proposalCid AcceptCeth
+
+reserveCethForTrade
+  : ContractId CethHolding -> Party -> Party -> Party -> Party
+  -> Text -> Decimal
+  -> Script (Optional (ContractId CethHolding), ContractId CethReservation)
+reserveCethForTrade cethCid buyer seller gp solum tradeRef amount =
+  submit buyer do
+    exerciseCmd cethCid ReserveCeth with
+      tradeRef
+      seller
+      fundManager = gp
+      operator = solum
+      reserveAmount = amount
+
+issueInvestorCredential
+  : Party -> Party -> Party -> Text -> Text -> Time
+  -> Script (ContractId InvestorCredential)
+issueInvestorCredential solum investor regulator jurisdiction
+    credentialRef validUntil =
+  submit (actAs solum <> actAs investor) do
+    createCmd InvestorCredential with
+      operator = solum
+      investor
+      regulator
+      jurisdiction
+      credentialRef
+      validUntil
+
+-- ---------------------------------------------------------------------------
+-- Happy path: private offer → GP consent → atomic DvP
+-- ---------------------------------------------------------------------------
+
+privateAtomicSettlement : Script ()
+privateAtomicSettlement = do
+  solum          <- allocateParty "Solum"
+  registry       <- allocateParty "onRails"
+  gp             <- allocateParty "MeridianGP"
+  otherGp        <- allocateParty "NorthstarGP"
+  sellerReg      <- allocateParty "US-CA-Regulator"
+  buyerReg       <- allocateParty "UK-FCA-Regulator"
+  unrelatedReg   <- allocateParty "SG-MAS-Regulator"
+  seller         <- allocateParty "SellerLP"
+  buyer          <- allocateParty "ChosenBuyer"
+  uninvolvedLp   <- allocateParty "UninvolvedLP"
+
+  sellerInterestCid <- issueFundInterest
+    gp seller sellerReg "US-CA" solum registry
+    "GEFI-2021" "Growth Equity Fund I" "Private Equity" 1000.0
+  _ <- issueFundInterest
+    gp uninvolvedLp sellerReg "US-CA" solum registry
+    "GEFI-2021" "Growth Equity Fund I" "Private Equity" 500.0
+  buyerCethCid <- mintCeth registry buyer 100.0
+  now <- getTime
+  buyerCredentialCid <- issueInvestorCredential
+    solum buyer buyerReg "UK-FCA" "KYC-BUYER-001"
+    (addRelTime now (days 30))
+
+  -- The offer consumes 250 units immediately.  Only 750 remain available.
+  (remaining, offerCid) <- submit seller do
+    exerciseCmd sellerInterestCid CreateDirectedOffer with
+      tradeRef = "SLM-24018"
+      chosenBuyer = buyer
+      buyerRegulator = buyerReg
+      buyerJurisdiction = "UK-FCA"
+      offeredUnits = 250.0
+      totalPriceCeth = 18.125
+
+  remainingCid <- case remaining of
+    Some cid -> pure cid
+    None -> abort "expected a 750-unit available remainder"
+
+  sellerAvailable <- query @FundInterest seller
+  totalFundUnits sellerAvailable === 750.0
+  sellerOffers <- query @DirectedOffer seller
+  case sellerOffers of
+    [(_, offer)] -> do
+      offer.units === 250.0
+      offer.chosenBuyer === buyer
+      offer.totalPriceCeth === 18.125
+    _ -> abort "seller must see exactly one 250-unit directed offer"
+
+  -- Ledger linearity plus the amount assertion prevents overselling.  The
+  -- failed command leaves the 750-unit remainder active and unchanged.
+  submitMustFail seller do
+    exerciseCmd remainingCid CreateDirectedOffer with
+      tradeRef = "SLM-OVERSOLD"
+      chosenBuyer = buyer
+      buyerRegulator = buyerReg
+      buyerJurisdiction = "UK-FCA"
+      offeredUnits = 751.0
+      totalPriceCeth = 20.0
+  sellerAvailableAfterFailure <- query @FundInterest seller
+  totalFundUnits sellerAvailableAfterFailure === 750.0
+
+  -- The offer is delivered to one named buyer, not broadcast to other LPs,
+  -- unrelated GPs, or unrelated regulators.
+  buyerOffers <- query @DirectedOffer buyer
+  length buyerOffers === 1
+  gpOffers <- query @DirectedOffer gp
+  length gpOffers === 1
+  sellerRegOffers <- query @DirectedOffer sellerReg
+  sellerRegOffers === []
+  buyerRegOffers <- query @DirectedOffer buyerReg
+  buyerRegOffers === []
+  uninvolvedOffers <- query @DirectedOffer uninvolvedLp
+  uninvolvedOffers === []
+  otherGpOffers <- query @DirectedOffer otherGp
+  otherGpOffers === []
+  unrelatedRegOffers <- query @DirectedOffer unrelatedReg
+  unrelatedRegOffers === []
+
+  (_, reservationCid) <- reserveCethForTrade
+    buyerCethCid buyer seller gp solum
+    "SLM-24018" 18.125
+
+  -- Reservation locks exactly 18.125 cETH.  The buyer can spend only the
+  -- 81.875 remainder.
+  buyerSpendable <- query @CethHolding buyer
+  totalCeth buyerSpendable === 81.875
+  reservations <- query @CethReservation buyer
+  case reservations of
+    [(_, reservation)] -> do
+      reservation.amount === 18.125
+      reservation.tradeRef === "SLM-24018"
+      reservation.seller === seller
+    _ -> abort "buyer must have one exact cETH reservation"
+  sellerRegReservations <- query @CethReservation sellerReg
+  sellerRegReservations === []
+  buyerRegReservations <- query @CethReservation buyerReg
+  buyerRegReservations === []
+  buyerRegCredentials <- query @InvestorCredential buyerReg
+  buyerRegCredentials === []
+
+  -- The reservation is visible, but the buyer's 81.875 spendable remainder
+  -- was created in a separate transaction and is not divulged with it.
+  solumSpendableView <- query @CethHolding solum
+  solumSpendableView === []
+  sellerSpendableView <- query @CethHolding seller
+  sellerSpendableView === []
+  gpSpendableView <- query @CethHolding gp
+  gpSpendableView === []
+  sellerRegSpendableView <- query @CethHolding sellerReg
+  sellerRegSpendableView === []
+  buyerRegSpendableView <- query @CethHolding buyerReg
+  buyerRegSpendableView === []
+
+  -- Even the seller cannot exercise the buyer-only acceptance choice.
+  submitMustFail seller do
+    exerciseCmd offerCid AcceptOffer with reservationCid, buyerCredentialCid
+  reservationAfterWrongAcceptor <- query @CethReservation buyer
+  length reservationAfterWrongAcceptor === 1
+
+  requestCid <- submit buyer do
+    exerciseCmd offerCid AcceptOffer with reservationCid, buyerCredentialCid
+  uncommittedAfterAccept <- query @CethReservation buyer
+  uncommittedAfterAccept === []
+  committed <- query @CommittedCeth buyer
+  committedCid <- case committed of
+    [(cid, lock)] -> do
+      lock.amount === 18.125
+      lock.tradeRef === "SLM-24018"
+      pure cid
+    _ -> abort "accepted offer must have one committed cETH lock"
+
+  sellerRequests <- query @TransferRequest seller
+  length sellerRequests === 1
+  gpRequests <- query @TransferRequest gp
+  length gpRequests === 1
+  solumRequests <- query @TransferRequest solum
+  length solumRequests === 1
+  sellerRegRequests <- query @TransferRequest sellerReg
+  sellerRegRequests === []
+  buyerRegRequests <- query @TransferRequest buyerReg
+  buyerRegRequests === []
+  uninvolvedRequests <- query @TransferRequest uninvolvedLp
+  uninvolvedRequests === []
+  otherGpRequests <- query @TransferRequest otherGp
+  otherGpRequests === []
+  unrelatedRegRequests <- query @TransferRequest unrelatedReg
+  unrelatedRegRequests === []
+
+  sellerCommittedView <- query @CommittedCeth seller
+  length sellerCommittedView === 1
+  gpCommittedView <- query @CommittedCeth gp
+  length gpCommittedView === 1
+  solumCommittedView <- query @CommittedCeth solum
+  length solumCommittedView === 1
+  sellerRegCommittedView <- query @CommittedCeth sellerReg
+  sellerRegCommittedView === []
+  buyerRegCommittedView <- query @CommittedCeth buyerReg
+  buyerRegCommittedView === []
+  uninvolvedCommittedView <- query @CommittedCeth uninvolvedLp
+  uninvolvedCommittedView === []
+  otherGpCommittedView <- query @CommittedCeth otherGp
+  otherGpCommittedView === []
+  unrelatedRegCommittedView <- query @CommittedCeth unrelatedReg
+  unrelatedRegCommittedView === []
+
+  -- Once accepted, the buyer cannot release funds behind the request's back.
+  submitMustFail buyer do exerciseCmd committedCid ReleaseCommitted
+  committedAfterReleaseFailure <- query @CommittedCeth buyer
+  length committedAfterReleaseFailure === 1
+
+  -- The buyer cannot impersonate the GP.  Failure preserves both locks.
+  submitMustFail buyer do
+    exerciseCmd requestCid ApproveTransfer with consentRef = "GP-CONSENT-001"
+  requestsAfterFailure <- query @TransferRequest buyer
+  length requestsAfterFailure === 1
+  committedAfterApprovalFailure <- query @CommittedCeth buyer
+  length committedAfterApprovalFailure === 1
+
+  approvedCid <- submit gp do
+    exerciseCmd requestCid ApproveTransfer with
+      consentRef = "GP-CONSENT-001"
+  sellerRegApprovals <- query @ApprovedTransfer sellerReg
+  sellerRegApprovals === []
+  buyerRegApprovals <- query @ApprovedTransfer buyerReg
+  buyerRegApprovals === []
+
+  -- A non-operator cannot settle.  Neither payment nor delivery occurs when
+  -- the command fails: the approved transfer and reservation stay active.
+  submitMustFail seller do exerciseCmd approvedCid SettleAtomically
+  buyerInterestsBeforeSettlement <- query @FundInterest buyer
+  buyerInterestsBeforeSettlement === []
+  approvedAfterFailure <- query @ApprovedTransfer seller
+  length approvedAfterFailure === 1
+  committedAfterSettlementFailure <- query @CommittedCeth buyer
+  length committedAfterSettlementFailure === 1
+
+  (_settlementCid, regulatorReceiptCids) <- submit solum do
+    exerciseCmd approvedCid SettleAtomically
+  length regulatorReceiptCids === 2
+
+  -- Exact post-settlement conservation: units moved once and cETH moved once.
+  sellerInterests <- query @FundInterest seller
+  totalFundUnits sellerInterests === 750.0
+  buyerInterests <- query @FundInterest buyer
+  case buyerInterests of
+    [(_, interest)] -> do
+      interest.units === 250.0
+      interest.owner === buyer
+      interest.ownerRegulator === buyerReg
+    _ -> abort "buyer must own exactly the settled 250-unit interest"
+
+  sellerCeth <- query @CethHolding seller
+  totalCeth sellerCeth === 18.125
+  buyerCeth <- query @CethHolding buyer
+  totalCeth buyerCeth === 81.875
+  activeReservations <- query @CethReservation buyer
+  activeReservations === []
+  activeCommittedCeth <- query @CommittedCeth buyer
+  activeCommittedCeth === []
+
+  -- Terminal workflow contracts were consumed; the immutable receipt is the
+  -- only trade artifact left and is scoped to the parties it names.
+  activeOffers <- query @DirectedOffer seller
+  activeOffers === []
+  activeRequests <- query @TransferRequest buyer
+  activeRequests === []
+  activeApprovals <- query @ApprovedTransfer gp
+  activeApprovals === []
+
+  sellerSettlements <- query @SettlementRecord seller
+  case sellerSettlements of
+    [(_, settlement)] -> do
+      settlement.tradeRef === "SLM-24018"
+      settlement.units === 250.0
+      settlement.totalPriceCeth === 18.125
+      settlement.consentRef === "GP-CONSENT-001"
+      settlement.cethRegistry === registry
+    _ -> abort "seller must see exactly one settlement receipt"
+  buyerSettlements <- query @SettlementRecord buyer
+  length buyerSettlements === 1
+  gpSettlements <- query @SettlementRecord gp
+  length gpSettlements === 1
+  solumSettlements <- query @SettlementRecord solum
+  length solumSettlements === 1
+  sellerRegSettlements <- query @SettlementRecord sellerReg
+  sellerRegSettlements === []
+  buyerRegSettlements <- query @SettlementRecord buyerReg
+  buyerRegSettlements === []
+
+  sellerRegReceipts <- query @RegulatorSettlementReceipt sellerReg
+  case sellerRegReceipts of
+    [(_, receipt)] -> do
+      receipt.jurisdiction === "US-CA"
+      receipt.role === "Observer"
+      receipt.parties === [seller, buyer]
+      receipt.assetClass === "Private Equity"
+      receipt.units === 250.0
+      receipt.tradeRef === "SLM-24018"
+      receipt.status === "Settled"
+    _ -> abort "seller regulator must see one limited US-CA receipt"
+  buyerRegReceipts <- query @RegulatorSettlementReceipt buyerReg
+  case buyerRegReceipts of
+    [(_, receipt)] -> do
+      receipt.jurisdiction === "UK-FCA"
+      receipt.role === "Observer"
+      receipt.parties === [seller, buyer]
+      receipt.assetClass === "Private Equity"
+      receipt.units === 250.0
+      receipt.tradeRef === "SLM-24018"
+      receipt.status === "Settled"
+    _ -> abort "buyer regulator must see one limited UK-FCA receipt"
+  solumRegulatorReceipts <- query @RegulatorSettlementReceipt solum
+  length solumRegulatorReceipts === 2
+  sellerRegulatorReceipts <- query @RegulatorSettlementReceipt seller
+  sellerRegulatorReceipts === []
+  buyerRegulatorReceipts <- query @RegulatorSettlementReceipt buyer
+  buyerRegulatorReceipts === []
+  gpRegulatorReceipts <- query @RegulatorSettlementReceipt gp
+  gpRegulatorReceipts === []
+  uninvolvedRegulatorReceipts <- query @RegulatorSettlementReceipt uninvolvedLp
+  uninvolvedRegulatorReceipts === []
+  otherGpRegulatorReceipts <- query @RegulatorSettlementReceipt otherGp
+  otherGpRegulatorReceipts === []
+
+  -- Same fund, same manager, and even the same seller jurisdiction do not
+  -- entitle another LP to any fact about the transaction.
+  uninvolvedHoldings <- query @FundInterest uninvolvedLp
+  case uninvolvedHoldings of
+    [(_, interest)] -> interest.units === 500.0
+    _ -> abort "uninvolved LP must see only its own position"
+  uninvolvedSettlements <- query @SettlementRecord uninvolvedLp
+  uninvolvedSettlements === []
+  otherGpSettlements <- query @SettlementRecord otherGp
+  otherGpSettlements === []
+  unrelatedRegSettlements <- query @SettlementRecord unrelatedReg
+  unrelatedRegSettlements === []
+  unrelatedRegReceipts <- query @RegulatorSettlementReceipt unrelatedReg
+  unrelatedRegReceipts === []
+
+  -- Regulators receive neither live LP positions nor a cap table.  Their only
+  -- active artifact is the limited receipt asserted above.
+  sellerRegInterests <- query @FundInterest sellerReg
+  sellerRegInterests === []
+  buyerRegInterests <- query @FundInterest buyerReg
+  buyerRegInterests === []
+  unrelatedRegInterests <- query @FundInterest unrelatedReg
+  unrelatedRegInterests === []
+
+  debug "privateAtomicSettlement: directed privacy and atomic DvP hold"
+
+-- ---------------------------------------------------------------------------
+-- Cancellation: both reserved assets return without settlement
+-- ---------------------------------------------------------------------------
+
+cancellationReleasesBothAssets : Script ()
+cancellationReleasesBothAssets = do
+  solum     <- allocateParty "Solum-Cancel"
+  registry  <- allocateParty "onRails-Cancel"
+  gp        <- allocateParty "GP-Cancel"
+  sellerReg <- allocateParty "SellerReg-Cancel"
+  buyerReg  <- allocateParty "BuyerReg-Cancel"
+  seller    <- allocateParty "Seller-Cancel"
+  buyer     <- allocateParty "Buyer-Cancel"
+
+  interestCid <- issueFundInterest
+    gp seller sellerReg "US-CA" solum registry
+    "INFRA-2022" "Infrastructure Fund II" "Infrastructure" 400.0
+  cethCid <- mintCeth registry buyer 50.0
+  now <- getTime
+  buyerCredentialCid <- issueInvestorCredential
+    solum buyer buyerReg "UK-FCA" "KYC-CANCEL-001"
+    (addRelTime now (days 30))
+
+  (_, offerCid) <- submit seller do
+    exerciseCmd interestCid CreateDirectedOffer with
+      tradeRef = "SLM-CANCEL-001"
+      chosenBuyer = buyer
+      buyerRegulator = buyerReg
+      buyerJurisdiction = "UK-FCA"
+      offeredUnits = 150.0
+      totalPriceCeth = 12.0
+  (_, reservationCid) <- reserveCethForTrade
+    cethCid buyer seller gp solum
+    "SLM-CANCEL-001" 12.0
+  infrastructureOffers <- query @DirectedOffer seller
+  case infrastructureOffers of
+    [(_, offer)] -> offer.assetClass === "Infrastructure"
+    _ -> abort "infrastructure offer must retain its asset class"
+  requestCid <- submit buyer do
+    exerciseCmd offerCid AcceptOffer with reservationCid, buyerCredentialCid
+
+  pendingSellerUnits <- query @FundInterest seller
+  totalFundUnits pendingSellerUnits === 250.0
+  pendingBuyerCeth <- query @CethHolding buyer
+  totalCeth pendingBuyerCeth === 38.0
+  pendingReservations <- query @CethReservation buyer
+  pendingReservations === []
+  pendingCommittedCeth <- query @CommittedCeth buyer
+  length pendingCommittedCeth === 1
+
+  (releasedInterestCid, releasedCethCid) <- submit seller do
+    exerciseCmd requestCid CancelTransferRequest
+
+  -- Cancellation recreates the full 150-unit slice and the full 12 cETH in
+  -- the same transaction.  No SettlementRecord can exist.
+  releasedSellerUnits <- query @FundInterest seller
+  totalFundUnits releasedSellerUnits === 400.0
+  releasedBuyerCeth <- query @CethHolding buyer
+  totalCeth releasedBuyerCeth === 50.0
+  reservationsAfterCancel <- query @CethReservation buyer
+  reservationsAfterCancel === []
+  committedAfterCancel <- query @CommittedCeth buyer
+  committedAfterCancel === []
+  settlementsAfterCancel <- query @SettlementRecord seller
+  settlementsAfterCancel === []
+
+  -- The pre-acceptance cancellation path also returns its exact unit lock.
+  (_, secondOfferCid) <- submit seller do
+    exerciseCmd releasedInterestCid CreateDirectedOffer with
+      tradeRef = "SLM-CANCEL-002"
+      chosenBuyer = buyer
+      buyerRegulator = buyerReg
+      buyerJurisdiction = "UK-FCA"
+      offeredUnits = 100.0
+      totalPriceCeth = 8.0
+  secondReleasedInterestCid <- submit seller do
+    exerciseCmd secondOfferCid CancelOffer
+  sellerUnitsAfterOfferCancel <- query @FundInterest seller
+  totalFundUnits sellerUnitsAfterOfferCancel === 400.0
+  sellerOffersAfterCancel <- query @DirectedOffer seller
+  sellerOffersAfterCancel === []
+
+  -- A reservation created before offer acceptance can be cancelled with the
+  -- offer in one jointly authorized transaction, leaving no orphaned lock.
+  (_, reservedCancelOfferCid) <- submit seller do
+    exerciseCmd secondReleasedInterestCid CreateDirectedOffer with
+      tradeRef = "SLM-CANCEL-RESERVED"
+      chosenBuyer = buyer
+      buyerRegulator = buyerReg
+      buyerJurisdiction = "UK-FCA"
+      offeredUnits = 90.0
+      totalPriceCeth = 6.0
+  (_, reservedCancelReservationCid) <- reserveCethForTrade
+    releasedCethCid buyer seller gp solum
+    "SLM-CANCEL-RESERVED" 6.0
+  (reservedReleasedInterestCid, reservedReleasedCethCid) <-
+    submit (actAs seller <> actAs buyer) do
+      exerciseCmd reservedCancelOfferCid CancelOfferWithReservation with
+        reservationCid = reservedCancelReservationCid
+
+  sellerUnitsAfterReservedCancel <- query @FundInterest seller
+  totalFundUnits sellerUnitsAfterReservedCancel === 400.0
+  buyerCethAfterReservedCancel <- query @CethHolding buyer
+  totalCeth buyerCethAfterReservedCancel === 50.0
+  reservationsAfterReservedCancel <- query @CethReservation buyer
+  reservationsAfterReservedCancel === []
+  committedAfterReservedCancel <- query @CommittedCeth buyer
+  committedAfterReservedCancel === []
+  offersAfterReservedCancel <- query @DirectedOffer seller
+  offersAfterReservedCancel === []
+
+  -- Even after the GP has approved, joint counterparty cancellation restores
+  -- the exact unit and payment locks without producing a settlement receipt.
+  (_, approvedCancelOfferCid) <- submit seller do
+    exerciseCmd reservedReleasedInterestCid CreateDirectedOffer with
+      tradeRef = "SLM-CANCEL-003"
+      chosenBuyer = buyer
+      buyerRegulator = buyerReg
+      buyerJurisdiction = "UK-FCA"
+      offeredUnits = 80.0
+      totalPriceCeth = 5.0
+  (_, approvedCancelReservationCid) <- reserveCethForTrade
+    reservedReleasedCethCid buyer seller gp solum
+    "SLM-CANCEL-003" 5.0
+  approvedCancelRequestCid <- submit buyer do
+    exerciseCmd approvedCancelOfferCid AcceptOffer with
+      reservationCid = approvedCancelReservationCid
+      buyerCredentialCid
+  approvedCancelCid <- submit gp do
+    exerciseCmd approvedCancelRequestCid ApproveTransfer with
+      consentRef = "GP-CANCEL-CONSENT-001"
+  _ <- submit (actAs seller <> actAs buyer) do
+    exerciseCmd approvedCancelCid CancelApprovedTransfer
+
+  sellerUnitsAfterApprovedCancel <- query @FundInterest seller
+  totalFundUnits sellerUnitsAfterApprovedCancel === 400.0
+  buyerCethAfterApprovedCancel <- query @CethHolding buyer
+  totalCeth buyerCethAfterApprovedCancel === 50.0
+  reservationsAfterApprovedCancel <- query @CethReservation buyer
+  reservationsAfterApprovedCancel === []
+  committedAfterApprovedCancel <- query @CommittedCeth buyer
+  committedAfterApprovedCancel === []
+  settlementsAfterApprovedCancel <- query @SettlementRecord seller
+  settlementsAfterApprovedCancel === []
+
+  debug "cancellationReleasesBothAssets: unit and cETH locks released exactly"
+
+-- ---------------------------------------------------------------------------
+-- GP rejection: release plus scoped immutable decision
+-- ---------------------------------------------------------------------------
+
+gpRejectionIsOnLedgerAndScoped : Script ()
+gpRejectionIsOnLedgerAndScoped = do
+  solum        <- allocateParty "Solum-Reject"
+  registry     <- allocateParty "onRails-Reject"
+  gp           <- allocateParty "GP-Reject"
+  sellerReg    <- allocateParty "SellerReg-Reject"
+  buyerReg     <- allocateParty "BuyerReg-Reject"
+  unrelatedReg <- allocateParty "UnrelatedReg-Reject"
+  seller       <- allocateParty "Seller-Reject"
+  buyer        <- allocateParty "Buyer-Reject"
+  uninvolvedLp <- allocateParty "UninvolvedLP-Reject"
+
+  interestCid <- issueFundInterest
+    gp seller sellerReg "US-CA" solum registry
+    "ECO-2020" "European Credit Opportunities" "Private Credit" 300.0
+  _ <- issueFundInterest
+    gp uninvolvedLp sellerReg "US-CA" solum registry
+    "ECO-2020" "European Credit Opportunities" "Private Credit" 25.0
+  cethCid <- mintCeth registry buyer 40.0
+  now <- getTime
+  buyerCredentialCid <- issueInvestorCredential
+    solum buyer buyerReg "UK-FCA" "KYC-REJECT-001"
+    (addRelTime now (days 30))
+
+  (_, offerCid) <- submit seller do
+    exerciseCmd interestCid CreateDirectedOffer with
+      tradeRef = "SLM-REJECT-001"
+      chosenBuyer = buyer
+      buyerRegulator = buyerReg
+      buyerJurisdiction = "UK-FCA"
+      offeredUnits = 100.0
+      totalPriceCeth = 11.0
+  (_, reservationCid) <- reserveCethForTrade
+    cethCid buyer seller gp solum
+    "SLM-REJECT-001" 11.0
+  requestCid <- submit buyer do
+    exerciseCmd offerCid AcceptOffer with reservationCid, buyerCredentialCid
+
+  (_, _, rejectionCid) <- submit gp do
+    exerciseCmd requestCid RejectTransfer with
+      reason = "Transfer restriction in the limited partnership agreement"
+
+  -- Rejection is terminal for the request and conserves both assets exactly.
+  sellerUnits <- query @FundInterest seller
+  totalFundUnits sellerUnits === 300.0
+  buyerCeth <- query @CethHolding buyer
+  totalCeth buyerCeth === 40.0
+  activeRequests <- query @TransferRequest buyer
+  activeRequests === []
+  reservations <- query @CethReservation buyer
+  reservations === []
+  committedCeth <- query @CommittedCeth buyer
+  committedCeth === []
+  settlements <- query @SettlementRecord seller
+  settlements === []
+
+  rejection <- queryContractId gp rejectionCid
+  case rejection of
+    Some decision -> do
+      decision.tradeRef === "SLM-REJECT-001"
+      decision.units === 100.0
+      decision.totalPriceCeth === 11.0
+      decision.assetClass === "Private Credit"
+      decision.reason ===
+        "Transfer restriction in the limited partnership agreement"
+    None -> abort "GP must be able to query its active rejection record"
+
+  sellerRejections <- query @TransferRejection seller
+  length sellerRejections === 1
+  buyerRejections <- query @TransferRejection buyer
+  length buyerRejections === 1
+  solumRejections <- query @TransferRejection solum
+  length solumRejections === 1
+  sellerRegRejections <- query @TransferRejection sellerReg
+  sellerRegRejections === []
+  buyerRegRejections <- query @TransferRejection buyerReg
+  buyerRegRejections === []
+  uninvolvedRejections <- query @TransferRejection uninvolvedLp
+  uninvolvedRejections === []
+  unrelatedRegRejections <- query @TransferRejection unrelatedReg
+  unrelatedRegRejections === []
+  sellerRegSettlementReceipts <- query @RegulatorSettlementReceipt sellerReg
+  sellerRegSettlementReceipts === []
+  buyerRegSettlementReceipts <- query @RegulatorSettlementReceipt buyerReg
+  buyerRegSettlementReceipts === []
+
+  debug "gpRejectionIsOnLedgerAndScoped: rejection audited without leakage"
+
+-- ---------------------------------------------------------------------------
+-- Guard rails: invalid terms and inadequate cETH never mutate state
+-- ---------------------------------------------------------------------------
+
+invalidCommandsPreserveState : Script ()
+invalidCommandsPreserveState = do
+  solum     <- allocateParty "Solum-Guards"
+  registry  <- allocateParty "onRails-Guards"
+  fakeRegistry <- allocateParty "LookalikeCethIssuer-Guards"
+  gp        <- allocateParty "GP-Guards"
+  sellerReg <- allocateParty "SellerReg-Guards"
+  buyerReg  <- allocateParty "BuyerReg-Guards"
+  seller    <- allocateParty "Seller-Guards"
+  buyer     <- allocateParty "Buyer-Guards"
+
+  interestCid <- issueFundInterest
+    gp seller sellerReg "US-CA" solum registry
+    "VENTURE-2023" "Venture Fund III" "Private Equity" 200.0
+  cethCid <- mintCeth registry buyer 10.0
+  now <- getTime
+  buyerCredentialCid <- issueInvestorCredential
+    solum buyer buyerReg "UK-FCA" "KYC-GUARDS-VALID"
+    (addRelTime now (days 30))
+
+  -- Invalid units, self-dealing, and zero consideration are rejected without
+  -- consuming the seller's original position.
+  submitMustFail seller do
+    exerciseCmd interestCid CreateDirectedOffer with
+      tradeRef = "SLM-ZERO-UNITS"
+      chosenBuyer = buyer
+      buyerRegulator = buyerReg
+      buyerJurisdiction = "UK-FCA"
+      offeredUnits = 0.0
+      totalPriceCeth = 1.0
+  submitMustFail seller do
+    exerciseCmd interestCid CreateDirectedOffer with
+      tradeRef = "SLM-SELF"
+      chosenBuyer = seller
+      buyerRegulator = sellerReg
+      buyerJurisdiction = "US-CA"
+      offeredUnits = 10.0
+      totalPriceCeth = 1.0
+  submitMustFail seller do
+    exerciseCmd interestCid CreateDirectedOffer with
+      tradeRef = "SLM-ZERO-PRICE"
+      chosenBuyer = buyer
+      buyerRegulator = buyerReg
+      buyerJurisdiction = "UK-FCA"
+      offeredUnits = 10.0
+      totalPriceCeth = 0.0
+
+  afterInvalidOffers <- query @FundInterest seller
+  totalFundUnits afterInvalidOffers === 200.0
+
+  (_, expensiveOfferCid) <- submit seller do
+    exerciseCmd interestCid CreateDirectedOffer with
+      tradeRef = "SLM-INSUFFICIENT-CETH"
+      chosenBuyer = buyer
+      buyerRegulator = buyerReg
+      buyerJurisdiction = "UK-FCA"
+      offeredUnits = 50.0
+      totalPriceCeth = 11.0
+
+  -- The buyer has only 10 cETH.  Reservation fails atomically: its cETH
+  -- remains spendable and the directed offer remains active.
+  submitMustFail buyer do
+    exerciseCmd cethCid ReserveCeth with
+      tradeRef = "SLM-INSUFFICIENT-CETH"
+      seller
+      fundManager = gp
+      operator = solum
+      reserveAmount = 11.0
+  buyerCethAfterFailure <- query @CethHolding buyer
+  totalCeth buyerCethAfterFailure === 10.0
+  reservationsAfterFailure <- query @CethReservation buyer
+  reservationsAfterFailure === []
+  offerAfterFailure <- query @DirectedOffer buyer
+  length offerAfterFailure === 1
+
+  -- A sufficiently funded look-alike token still cannot satisfy the offer:
+  -- its registry is not the cETH registry pinned into the fund position.
+  fakeCethCid <- mintCeth fakeRegistry buyer 100.0
+  (_, fakeReservationCid) <- reserveCethForTrade
+    fakeCethCid buyer seller gp solum
+    "SLM-INSUFFICIENT-CETH" 11.0
+  submitMustFail buyer do
+    exerciseCmd expensiveOfferCid AcceptOffer with
+      reservationCid = fakeReservationCid
+      buyerCredentialCid
+  allBuyerTokenHoldings <- query @CethHolding buyer
+  totalCeth allBuyerTokenHoldings === 99.0
+  reservationsAfterFakeToken <- query @CethReservation buyer
+  length reservationsAfterFakeToken === 1
+  offerAfterFakeToken <- query @DirectedOffer buyer
+  length offerAfterFakeToken === 1
+
+  -- The rejected look-alike reservation remains independently releasable.
+  _ <- submit buyer do
+    exerciseCmd fakeReservationCid ReleaseReservation
+  holdingsAfterFakeRelease <- query @CethHolding buyer
+  totalCeth holdingsAfterFakeRelease === 110.0
+  reservationsAfterFakeRelease <- query @CethReservation buyer
+  reservationsAfterFakeRelease === []
+
+  -- Eligibility is also time-bounded.  A correctly scoped but expired
+  -- credential cannot accept an otherwise valid trusted-cETH reservation.
+  expiredCredentialCid <- issueInvestorCredential
+    solum buyer buyerReg "UK-FCA" "KYC-GUARDS-EXPIRED" now
+  wrongRouteCredentialCid <- issueInvestorCredential
+    solum buyer sellerReg "US-CA" "KYC-GUARDS-WRONG-ROUTE"
+    (addRelTime now (days 30))
+  _ <- passTime (days 1)
+  extraTrustedCethCid <- mintCeth registry buyer 20.0
+  (_, trustedReservationCid) <- reserveCethForTrade
+    extraTrustedCethCid buyer seller gp solum
+    "SLM-INSUFFICIENT-CETH" 11.0
+  submitMustFail buyer do
+    exerciseCmd expensiveOfferCid AcceptOffer with
+      reservationCid = trustedReservationCid
+      buyerCredentialCid = expiredCredentialCid
+  submitMustFail buyer do
+    exerciseCmd expensiveOfferCid AcceptOffer with
+      reservationCid = trustedReservationCid
+      buyerCredentialCid = wrongRouteCredentialCid
+  trustedReservationAfterExpiryFailure <- query @CethReservation buyer
+  length trustedReservationAfterExpiryFailure === 1
+  offerAfterExpiryFailure <- query @DirectedOffer buyer
+  length offerAfterExpiryFailure === 1
+  _ <- submit buyer do
+    exerciseCmd trustedReservationCid ReleaseReservation
+  allHoldingsAfterExpiryRelease <- query @CethHolding buyer
+  totalCeth allHoldingsAfterExpiryRelease === 130.0
+
+  debug "invalidCommandsPreserveState: failed commands have no partial effects"
