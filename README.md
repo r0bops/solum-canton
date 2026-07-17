@@ -1,86 +1,139 @@
 # Solum
 
-**Solid ground for private markets.** A private secondary market for private-company equity on Canton Network — jurisdiction-scoped regulatory visibility, atomic cETH settlement, no exposed cap table.
+**Solid ground for private markets.** Privacy-preserving settlement infrastructure for LP secondaries on Canton Network: one named buyer, on-ledger GP consent, atomic delivery-versus-payment in cETH, and jurisdiction-scoped oversight.
 
-HackCanton Season #2 — Track 1 (RWA & Business Workflows), Track 3 (Investment Infrastructure) · cETH Ecosystem Challenge
+HackCanton Season #2 — RWA & Business Workflows · Investment Infrastructure · cETH Ecosystem Challenge
 
-*Solum* is Latin for ground: each party sees its own parcel of the ledger, and nothing else exists from its point of view.
-
----
+*Solum* is Latin for ground. Each party receives only its parcel of a transaction; an uninvolved investor does not receive a redacted record—the trade is absent from that party’s ledger view.
 
 ## The problem
 
-Shareholders in private companies worldwide have no way to sell their equity before an exit, because any secondary market that could support that trade forces them to expose their full position and identity to counterparties and regulators who should only see what's relevant to their jurisdiction. Today's options are a binary: total illiquidity, or liquidity at the cost of full exposure.
+Limited partners typically commit capital to private funds for roughly ten years. A secondary sale can create liquidity, but seller intent is highly sensitive: broad distribution can widen the discount, unsettle co-investors, and expose confidential fund data. The operational workflow is also fragmented across email, legal documents, GP approvals, escrow, payment, transfer registers, and after-the-fact regulatory reporting.
+
+Solum models that workflow as a private bilateral settlement rail:
+
+- a seller carves out owned, unlocked fund units and directs terms to one qualified buyer;
+- the buyer reserves the exact cETH consideration without transferring it early;
+- the fund manager approves or rejects the transfer on-ledger;
+- approved units and payment settle atomically; and
+- each affected regulator receives a separate, price-free jurisdiction receipt while unrelated LPs receive nothing.
 
 ## Why Canton
 
-The concept was previously prototyped on Avalanche with encrypted balances (eERC20), circom circuits, five on-chain verifiers, and an auditor decryption key — a ZK stack with a trusted-setup ceremony still pending. Canton makes that entire stack unnecessary:
-
-| Previous implementation (Avalanche) | Solum on Canton |
+| Conventional or public-chain workflow | Solum on Canton |
 |---|---|
-| eERC20 encrypted balances + circom + 5 verifiers | **Nothing.** Sub-transaction privacy is native to the ledger |
-| Trusted setup (pending, retroactive risk) | Does not exist as a problem |
-| Auditor decryption key handed to regulator | Regulator is an **observer party** on relevant contracts |
-| Transaction graph publicly visible (metadata leak) | Non-stakeholders can't see that a contract **exists** |
-| Registrar whitelist contract | `VerifiedInvestor` credential template |
-| Public order book | Directed offers + matching operator (no position leakage) |
+| Seller intent distributed through email or an order book | Directed contract visible only to its stakeholders |
+| Privacy bolted on with encryption keys or ZK infrastructure | Sub-transaction privacy is native to the ledger model |
+| GP approval stored as a document outside settlement | GP consent is an explicit ledger choice and prerequisite |
+| Payment and register transfer occur separately | Both legs commit in one Daml transaction tree |
+| Regulator receives exports or broad database access | Separate price-free receipts are disclosed only to the relevant jurisdiction observer |
 
-The key property: an investor in the same company, same share class, same jurisdiction as a seller **cannot observe the seller's position, offer, or trade** — not the amount, not the counterparty, not even the fact a transaction occurred. Each jurisdiction's regulator sees exactly the contracts touching its jurisdiction, in real time, with no key management. Nobody — including regulators — ever holds the full cap table.
+The privacy property is verified in `Solum.Test`. The seller, buyer, fund manager, and Solum operator receive the full `SettlementRecord`; each assigned regulator receives only its own `RegulatorSettlementReceipt`; and an uninvolved LP receives no trade contract at all. This is Canton disclosure, not UI redaction.
 
-## The workflow (Track 1: create → update → transfer → audit)
+## Daml workflow
 
-1. **Create** — `IssuanceProposal` → `ShareHolding` (signatories: issuer + owner; observer: owner's regulator)
-2. **Update** — `SplitHolding` to carve a slice; `SellOffer` visible only to the operator and the seller's regulator; `BuyCommitment` visible only to the operator and the buyer's regulator
-3. **Transfer** — `MatchAndSettle`: **one atomic transaction** executes the payment leg (cETH buyer→seller), the delivery leg (shares seller→buyer, regulatory visibility moves to the buyer's jurisdiction), and the audit leg. No escrow, no bridge, no settlement risk.
-4. **Audit** — `SettlementRecord` observed by both counterparties and **both** jurisdictions' regulators, and no one else.
+1. **Establish eligible positions** — `FundInterestProposal.AcceptFundInterest` creates the seller's `FundInterest`; the operator and buyer jointly sign an expiring `InvestorCredential`; and the local harness accepts a `CethMintProposal` for test funds.
+2. **Direct and lock the offer** — `FundInterest.CreateDirectedOffer` carves out the units immediately and creates a `DirectedOffer` for one named buyer. There is no listing or order book.
+3. **Reserve payment** — the buyer exercises `CethHolding.ReserveCeth`, locking the exact consideration in a trade-bound `CethReservation`.
+4. **Accept and request consent** — the buyer exercises `DirectedOffer.AcceptOffer` with its credential and matching reservation, creating a `TransferRequest` and non-unilaterally-releasable `CommittedCeth`.
+5. **Record the GP decision** — `TransferRequest.ApproveTransfer` creates an `ApprovedTransfer`. Rejection creates a private `TransferRejection`; cancellation or rejection restores the fund units and spendable test cETH in the same transaction.
+6. **Settle atomically** — the operator exercises `ApprovedTransfer.SettleAtomically`. Payment, delivery, the full `SettlementRecord`, and one price-free `RegulatorSettlementReceipt` per distinct affected regulator are consequences of the same Canton transaction.
 
-## How cETH is used (cETH Challenge qualification)
+Cancellation and rejection paths are first-class commands, not UI-only state changes. The test suite covers happy-path DvP, oversell prevention, insufficient cETH, releases, and per-party privacy.
 
-cETH is the **payment leg of every DvP settlement** — it drives a state change in the core flow, it is not displayed as a balance:
+## cETH integration status
 
-- `BuyCommitment` references the buyer's `CethHolding`; `ExecuteBuy` exercises `TransferCeth`, archiving the buyer's position and creating a new one for the seller (plus change), **inside the same transaction** that moves the shares.
-- Every secondary trade on the platform therefore settles in cETH → recurring, per-trade cETH transaction volume, which is exactly the activity the rubric scores.
-- **This repo ships a simplified `CethHolding` mock** (`daml/Solum/Ceth.daml`) so the flow runs end-to-end on a local sandbox with `daml test`, no external dependencies. In production the mock is replaced by the real cETH instrument operated by onRails, which is **CIP-56 compliant** (Canton Token Standard) — the mock's `TransferCeth` choice maps 1:1 onto the token standard's transfer/allocation interfaces, so only the settlement code path changes, not the model. Integration guide: https://www.ceth.network/integration
+cETH is the payment leg that drives the core state change. The local Daml package includes a deliberately simplified `CethHolding`/`CethReservation` instrument so every invariant and atomic transfer can run in the separate `daml-test` package without an external service.
+
+The local instrument is a **test stand-in, not the live onRails token**. Production/DevNet integration still requires the real cETH CIP-56 allocation and transfer interfaces plus provisioned parties. The repository does not silently substitute the stand-in while claiming live cETH settlement.
+
+## Product workspace
+
+The Next.js application contains a complete role-aware product workspace plus an executable ledger-evidence route:
+
+- `/` — editorial landing page matching the supplied Solum design;
+- `/app` — role dashboard;
+- `/app/market` and `/app/market/[assetId]` — permitted fund directory and bilateral offer builder;
+- `/app/portfolio` — participant holdings, locks, settlement changes, and CSV export;
+- `/app/transactions` and `/app/transactions/[transactionId]` — five participant actions, a separate privacy test harness, receipts, and an exact-party inspector;
+- `/app/compliance` — scoped GP queue, observer records, routes, and enforced simulation policies;
+- `/app/activity` — participant-scoped, searchable activity with JSON export; and
+- `/app/canton` — an optional server-proxied executable Daml flow with real ledger update IDs and per-party ACS verification.
+
+The browser simulation uses structured ledger-shaped updates, fixed-scale cETH arithmetic, inventory and cash reservations, collision-resistant IDs, versioned/validated persistence, origin-wide command serialization, scoped GP and regulator identities, and guarded state transitions. It intentionally uses one jurisdiction route per browser trade so the role switcher stays legible; the Daml workflow supports distinct seller and buyer regulators and emits a receipt for each. The browser is always labeled **Closed simulation** and never claims that its actions are live Canton writes.
+
+The separate Go service under `backend/` is the Canton integration harness. It exposes a six-step scripted flow against a configured local ledger or DevNet participant. The market, portfolio, and settlement-studio routes remain an explicitly labeled multi-asset browser simulation. When `SOLUM_CANTON_DEMO_ENABLED=true`, `/app/canton` reaches the Go harness through a same-origin, server-only proxy; the browser never receives the harness bearer token. See [DevNet operational notes](docs/DEVNET.md) for the exact boundary and prerequisites.
 
 ## Repository layout
 
-```
-daml.yaml
-daml/Solum/Main.daml    # KYC, holdings, offers, atomic DvP, audit records
-daml/Solum/Ceth.daml    # cETH payment-leg mock (CIP-56 stand-in for sandbox)
-daml/Solum/Test.daml    # end-to-end scenario + per-party privacy assertions
-demo/index.html         # landing page + "privacy lens" demo (open in browser)
-docs/BUSINESS_BRIEF.md  # 1-page brief: ICP, use case, who pays, why Canton
-docs/PILOT_PLAN.md      # pilot steps + required integrations
+```text
+app/                         Next.js App Router pages, metadata, errors, health check
+app/api/canton/              Fixed-command server proxy to the Go/Canton harness
+components/                  Landing and multi-route product UI
+lib/product.ts               Typed domain fixtures and exact arithmetic helpers
+lib/product-state.ts         Versioned runtime validation and persistence schema
+lib/ledger-adapter.ts        Invariant-checking closed-simulation command boundary
+lib/participant-query.ts     Exact-party contract query and privacy verification
+daml/Solum/Main.daml         LP interest, directed offer, GP consent, atomic DvP
+daml/Solum/Ceth.daml         Local cETH holding/reservation stand-in
+daml-test/daml/Solum/Test.daml
+                             Workflow, failure-path, and privacy scenarios
+backend/                     Go Canton integration harness and HTTP API
+config/parties.example.json  Required DevNet party-key topology
+docs/BUSINESS_BRIEF.md       ICP, business model, and why Canton
+docs/PILOT_PLAN.md           Staged pilot and live integration gates
+docs/DEVNET.md               Local-ledger and DevNet runbook with access findings
+docs/SUBMISSION_CHECKLIST.md External hackathon evidence and submission gates
+scripts/devnet-preflight.py  Read-only auth, rights, package, and ACS diagnostics
+scripts/e2e-devnet           Drives and verifies the Go harness end to end
+tests/landing.spec.ts        Responsive, accessibility, privacy, and workflow E2E tests
 ```
 
-## Quickstart
+## Run locally
 
 ```bash
-# 1. Install the Daml SDK (see daml.yaml for the pinned version)
-curl -sSL https://get.daml.com/ | sh
-
-# 2. Build and run the end-to-end test with privacy assertions
-daml build
-daml test
-
-# 3. Interactive: sandbox + navigator
-daml start
-
-# 4. Landing + demo UI (no backend — simulated ledger, identical privacy rules)
-open demo/index.html
+npm ci
+npm run dev
+# http://localhost:3000
 ```
 
-The test script `Solum.Test:fullFlow` is the fastest way to evaluate the project: it runs issuance → offer → commitment → atomic settlement, then **queries the ledger as each party** and asserts what each one can and cannot see (a third investor sees nothing; each regulator sees only its jurisdiction's slice).
+Production verification:
 
-## Team & infrastructure
+```bash
+npm run lint
+npx tsc --noEmit
+npm run build
+npm run test:e2e
+```
 
-The team operates production Canton Network infrastructure on the Global Synchronizer mainnet (`pathrocknetwork` validator), plus node infrastructure across multiple networks. Path to mainnet is an operational plan, not an aspiration — see `docs/PILOT_PLAN.md`.
+Daml and Go verification:
 
-## Prior work disclosure (per hackathon rules)
+```bash
+daml build
+daml build --all
+daml test --package-root daml-test
+daml damlc lint daml/Solum/Ceth.daml
+daml damlc lint daml/Solum/Main.daml
+(cd daml-test && daml damlc lint daml/Solum/Test.daml)
 
-The concept was previously prototyped under the name ArkChain on Avalanche (Solidity + eERC20 + circom): https://github.com/ArkChain-Labs/ArkChain. That codebase shares **zero code** with this repository — Solidity/circom and Daml have no overlap — and the entire Canton implementation (all Daml templates, tests, demo UI, and documentation in this repo) was designed and built during the hackathon period. The Avalanche prototype serves only as market-validation context.
+cd backend
+go mod verify
+go test -race ./...
+go vet ./...
+```
+
+The checked-in GitHub workflow automates the web, browser, Go, and support-script checks. The Daml SDK is pinned to a snapshot build, so its production/test builds and lint commands remain explicit local/release checks instead of an unreliable hosted-runner download.
+
+The production Docker image serves the Next.js product on port `3000`; `/api/health` is its health endpoint. The Go integration harness is a separate process and defaults to `127.0.0.1:8080`; non-loopback exposure must be explicit. To enable the executable browser proof, set the server-only `SOLUM_CANTON_DEMO_ENABLED=true` and `SOLUM_API_BASE`. If the harness requires `DEMO_WRITE_TOKEN`, give the same value to the Next.js server; it is never serialized to the client.
+
+## DevNet path
+
+DevNet requires valid OAuth credentials, all eight provisioned party IDs, an uploaded/vetted DAR, and permission for the authenticated user to act as the configured parties. Copy `.env.example` to `.env`, copy `config/parties.example.json` to `config/parties.json`, then follow `docs/DEVNET.md`. Never commit credentials or a populated deployment party file. The July 11 shared-node access check confirmed reads but did **not** establish party provisioning, DAR upload rights, or live CIP-56 settlement.
+
+## Prior work disclosure
+
+The original concept was prototyped as ArkChain on Avalanche using Solidity, encrypted ERC-20 balances, circom circuits, and verifier contracts. This repository contains a new Daml/Canton implementation and a product pivot to institutional LP fund secondaries. No Solidity or circom code is reused. The prior project is disclosed for market-validation context: https://github.com/ArkChain-Labs/ArkChain
 
 ## License
 
-MIT
+[MIT](LICENSE)
